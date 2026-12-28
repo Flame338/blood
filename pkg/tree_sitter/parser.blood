@@ -41,6 +41,7 @@ priv const CMP_TAKE_RIGHT: u8 = 4
 
 priv const U32_MAX: u32 = 4294967295
 priv const MAX_ZERO_WIDTH_STEPS: u32 = 4096
+priv const MAX_HALTED_VERSION_CREDIT: u32 = 64
 
 pub struct Parser {
     priv stack: Vec<StackSlot>,
@@ -1376,7 +1377,10 @@ priv fn gss_do_reduce(
     }
     let first_red_v = p.gss.slices[0].version
     let removed_vc: u32 = 0
-    let halted_vc = gss_halted_count(p.gss)
+    // Clamp the halted-version credit so a fork-then-halt cycle cannot grow heads without bound
+    // within one round; gss_condense_stack removes halted tombstones before the next round, and
+    // each version remains bounded by MAX_ZERO_WIDTH_STEPS.
+    let halted_vc = std.num.min(gss_halted_count(p.gss), MAX_HALTED_VERSION_CREDIT)
     let limit_v = MAX_VERSION_COUNT + MAX_VERSION_COUNT_OVERFLOW + halted_vc
     let top_is_no_lex = lang.lex_modes[top_state.to_u64()].lex_state == LEX_NO_ACCEPT
 
@@ -1811,18 +1815,9 @@ priv fn gss_run(
     let have_seed = true
     loop {
         let version: u32 = 0
-        let halted_steps: u32 = 0
         while version < p.gss.heads.len().to_u32() {
-            if halted_steps >= MAX_ZERO_WIDTH_STEPS {
-                if p.gss.heads[version.to_u64()].status == STATUS_ACTIVE {
-                    gss_pause(mut p.gss, version, NODE_NONE)
-                }
-                version += 1
-                continue
-            }
             let allow_reuse = use_reuse && p.gss.heads.len() == 1
             let zero_steps: u32 = 0
-            let max_zero_run: u32 = 0
             while p.gss.heads[version.to_u64()].status == STATUS_ACTIVE {
                 let pos_before = p.gss.nodes[p.gss.heads[version.to_u64()].node.to_u64()].pos
                 if have_seed && version == 0 {
@@ -1848,17 +1843,8 @@ priv fn gss_run(
                         break
                     }
                 } else {
-                    max_zero_run = std.num.max(max_zero_run, zero_steps)
                     zero_steps = 0
                 }
-            }
-            // gss_do_reduce widens its version cap by gss_halted_count, so a fork-then-halt cycle
-            // would otherwise append versions forever while resetting zero_steps. Charge the
-            // longest zero-width run (not the sum across real byte advances) so partial advances
-            // below last_position stay bounded without truncating valid multi-token reductions.
-            if p.gss.heads[version.to_u64()].status == STATUS_HALTED {
-                let run = std.num.max(max_zero_run, zero_steps)
-                halted_steps = halted_steps.saturating_add(run.saturating_add(1))
             }
             version += 1
         }
