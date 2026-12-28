@@ -43,7 +43,8 @@ priv fn py_strip_cr(raw: str) -> str {
     raw.clone()
 }
 
-/// Matches `python([0-9]+(\.[0-9]+)*)?` starting at `p` and returns the index just past it.
+/// Matches `python([0-9]+(\.[0-9]+)*)?(\.exe)?` (case-insensitive `.exe`) starting at `p` and
+/// returns the index just past it.
 priv fn py_match_token(b: [u8], p: u64) -> Option<u64> {
     if !kz_has_at(b, p, "python") { return .None }
     let q: u64 = p + 6u64
@@ -54,6 +55,14 @@ priv fn py_match_token(b: [u8], p: u64) -> Option<u64> {
             q += 2u64
             while q < n && kz_digit(b[q]) { q += 1u64 }
         }
+    }
+    if q + 4u64 <= n
+        && b[q] == '.'
+        && (b[q + 1u64] == 'e' || b[q + 1u64] == 'E')
+        && (b[q + 2u64] == 'x' || b[q + 2u64] == 'X')
+        && (b[q + 3u64] == 'e' || b[q + 3u64] == 'E')
+    {
+        q += 4u64
     }
     .Some(q)
 }
@@ -153,7 +162,31 @@ priv fn py_match_pipe_heredoc(b: [u8]) -> bool {
     false
 }
 
-/// `(^|[^A-Za-z0-9_.-])python([0-9]+(\.[0-9]+)*)?([[:space:]]+-[A-Za-z0-9]+)*[[:space:]]+-[A-Za-z0-9]*c([[:space:]'"]|$)`
+priv fn py_is_inline_c_end(b: [u8], k: u64) -> bool {
+    let n: u64 = b.len()
+    if k == n || py_is_space(b[k]) || b[k] == '\'' || b[k] == '"' { return true }
+    b[k] == '\\' && k + 1u64 < n && (b[k + 1u64] == '\'' || b[k + 1u64] == '"')
+}
+
+/// Skips one shell-like argument token starting at `pos` (handling simple single/double quotes).
+priv fn py_skip_arg_token(b: [u8], pos: u64) -> u64 {
+    let n: u64 = b.len()
+    let i: u64 = pos
+    if i < n && (b[i] == '\'' || b[i] == '"') {
+        let q: u8 = b[i]
+        i += 1u64
+        while i < n && b[i] != q {
+            if q == '"' && b[i] == '\\' && i + 1u64 < n { i += 2u64; continue }
+            i += 1u64
+        }
+        return if i < n { i + 1u64 } else { n }
+    }
+    while i < n && !py_is_space(b[i]) { i += 1u64 }
+    i
+}
+
+/// Matches inline `python[ver][.exe] [flags...] -c` (including escaped quotes after `-c` and
+/// value-taking `-W`, `-X`, and `--check-hash-based-pycs` options before `-c`).
 priv fn py_match_inline_c(b: [u8]) -> bool {
     let n: u64 = b.len()
     let p: u64 = 0u64
@@ -164,12 +197,30 @@ priv fn py_match_inline_c(b: [u8]) -> bool {
                 while i < n && py_is_space(b[i]) {
                     i = py_skip_ws(b, i)
                     if i >= n || b[i] != '-' { break }
+                    if kz_has_at(b, i, "--check-hash-based-pycs") {
+                        let after: u64 = i + 23u64
+                        if after < n && b[after] == '=' {
+                            i = py_skip_arg_token(b, after + 1u64)
+                            continue
+                        }
+                        if after < n && py_is_space(b[after]) {
+                            i = py_skip_arg_token(b, py_skip_ws(b, after))
+                            continue
+                        }
+                    }
                     let j: u64 = i + 1u64
                     let saw_c: bool = false
                     while j < n && py_is_alnum(b[j]) {
-                        if b[j] == 'c'
-                            && (j + 1u64 == n || py_is_space(b[j + 1u64]) || b[j + 1u64] == '\'' || b[j + 1u64] == '"')
-                        {
+                        if b[j] == 'W' || b[j] == 'X' {
+                            let val_at: u64 = if j + 1u64 < n && !py_is_space(b[j + 1u64]) {
+                                j + 1u64
+                            } else {
+                                py_skip_ws(b, j + 1u64)
+                            }
+                            j = py_skip_arg_token(b, val_at)
+                            break
+                        }
+                        if b[j] == 'c' && py_is_inline_c_end(b, j + 1u64) {
                             saw_c = true
                             break
                         }
@@ -186,29 +237,73 @@ priv fn py_match_inline_c(b: [u8]) -> bool {
     false
 }
 
-/// Matches `b?"([^"\\]*)"` at `pos` and returns `(has_slash, basename_start, close_quote_idx)`.
-priv fn py_quoted_basename(b: [u8], pos: u64) -> Option<(bool, u64, u64)> {
-    let n: u64 = b.len()
-    let p: u64 = pos
-    if p + 1u64 < n && b[p] == 'b' && b[p + 1u64] == '"' { p += 1u64 }
-    if p >= n || b[p] != '"' { return .None }
-    let body_start: u64 = p + 1u64
-    let seg: u64 = body_start
-    let i: u64 = body_start
-    while i < n && b[i] != '"' {
-        if b[i] == '\\' { return .None }
-        if b[i] == '/' { seg = i + 1u64 }
-        i += 1u64
+priv fn py_has_hashes(b: [u8], pos: u64, count: u64) -> bool {
+    if pos + count > b.len() { return false }
+    for k in 0u64..count {
+        if b[pos + k] != '#' { return false }
     }
-    if i >= n { return .None }
-    .Some((seg > body_start, seg, i))
+    true
 }
 
-/// Matches `b?"([^"\\]*\/)?python([0-9]+(\.[0-9]+)*)?"` at `pos`, returning `(has_slash, after_quote)`.
+/// Matches the opening of a Blood string or byte-string literal (`"`, `b"`, `r"`, `r#"`, `br"`,
+/// `br#"`, ...) at `pos`, returning `(is_raw, hash_count, body_start)`.
+priv fn py_string_open(b: [u8], pos: u64) -> Option<(bool, u64, u64)> {
+    let n: u64 = b.len()
+    if pos >= n { return .None }
+    if b[pos] == '"' { return .Some((false, 0u64, pos + 1u64)) }
+    if pos > 0u64 && kz_isword(b[pos - 1u64]) { return .None }
+    let p: u64 = pos
+    if b[p] == 'b' {
+        p += 1u64
+        if p >= n { return .None }
+        if b[p] == '"' { return .Some((false, 0u64, p + 1u64)) }
+    }
+    if b[p] != 'r' { return .None }
+    p += 1u64
+    let hashes: u64 = 0u64
+    while p < n && b[p] == '#' {
+        hashes += 1u64
+        p += 1u64
+    }
+    if p < n && b[p] == '"' { return .Some((true, hashes, p + 1u64)) }
+    .None
+}
+
+/// Matches a plain, byte, or raw Blood string literal at `pos` and returns
+/// `(has_sep, basename_start, close_quote_idx, after_literal_idx)`. Treats `/` and Windows `\`
+/// (escaped `\\` in normal strings, literal `\` in raw strings) as path separators.
+priv fn py_quoted_basename(b: [u8], pos: u64) -> Option<(bool, u64, u64, u64)> {
+    let .Some((is_raw, hashes, body_start)) = py_string_open(b, pos) else { return .None }
+    let n: u64 = b.len()
+    let seg: u64 = body_start
+    let i: u64 = body_start
+    while i < n {
+        if b[i] == '"' && (!is_raw || py_has_hashes(b, i + 1u64, hashes)) {
+            return .Some((seg > body_start, seg, i, i + 1u64 + hashes))
+        }
+        if b[i] == '\\' {
+            if is_raw {
+                seg = i + 1u64
+            } else if i + 1u64 < n && b[i + 1u64] == '\\' {
+                seg = i + 2u64
+                i += 2u64
+                continue
+            } else {
+                return .None
+            }
+        } else if b[i] == '/' {
+            seg = i + 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Matches a quoted Python path/name literal at `pos`, returning `(has_sep, after_literal)`.
 priv fn py_match_quoted_py(b: [u8], pos: u64) -> Option<(bool, u64)> {
-    let .Some((has_slash, seg, close)) = py_quoted_basename(b, pos) else { return .None }
+    let .Some((has_sep, seg, close, after)) = py_quoted_basename(b, pos) else { return .None }
     if py_match_token(b, seg) is .Some(end) && end == close {
-        return .Some((has_slash, close + 1u64))
+        return .Some((has_sep, after))
     }
     .None
 }
@@ -217,17 +312,15 @@ priv fn py_is_quoted_py(b: [u8], pos: u64) -> bool {
     py_match_quoted_py(b, pos) is .Some(_)
 }
 
-/// Matches `b?"([^"\\]*\/)?env"` at `pos` and returns the index just past the closing `"`.
+/// Matches a quoted `env` path/name literal at `pos` and returns the index just past the literal.
 priv fn py_match_quoted_env(b: [u8], pos: u64) -> Option<u64> {
-    let .Some((_, seg, close)) = py_quoted_basename(b, pos) else { return .None }
-    if close - seg == 3u64 && kz_has_at(b, seg, "env") { return .Some(close + 1u64) }
+    let .Some((_, seg, close, after)) = py_quoted_basename(b, pos) else { return .None }
+    if close - seg == 3u64 && kz_has_at(b, seg, "env") { return .Some(after) }
     .None
 }
 
 priv fn py_starts_quoted_flag(b: [u8], pos: u64) -> bool {
-    let n: u64 = b.len()
-    (pos + 1u64 < n && b[pos] == '"' && b[pos + 1u64] == '-')
-        || (pos + 2u64 < n && b[pos] == 'b' && b[pos + 1u64] == '"' && b[pos + 2u64] == '-')
+    py_string_open(b, pos) is .Some((_, _, body)) && body < b.len() && b[body] == '-'
 }
 
 priv fn py_is_first_arg_spawn(b: [u8], start: u64, end: u64) -> bool {
@@ -361,6 +454,117 @@ priv fn kaizen_py_guard_blood_line_hits(line: str, is_first_line: bool) -> bool 
     py_match_heredoc(b) || py_match_pipe_heredoc(b) || py_match_inline_c(b) || py_match_blood_spawn(b)
 }
 
+priv const PY_JOIN_MAX_BYTES: u64 = 65_536u64
+
+/// Strips any trailing `//` comment outside string/char literals, updates open `(` / `[` `depth`,
+/// and reports whether the trimmed code ends with a `program:` field label.
+priv fn py_blood_code_part(line: str, mut depth: u64) -> (str, bool) {
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    let code_end: u64 = n
+    while i < n {
+        if b[i] == '/' && i + 1u64 < n && b[i + 1u64] == '/' {
+            code_end = i
+            break
+        }
+        if py_string_open(b, i) is .Some((is_raw, hashes, body)) {
+            let k: u64 = body
+            while k < n {
+                if b[k] == '"' && (!is_raw || py_has_hashes(b, k + 1u64, hashes)) {
+                    k = k + 1u64 + hashes
+                    break
+                }
+                if !is_raw && b[k] == '\\' && k + 1u64 < n { k += 2u64; continue }
+                k += 1u64
+            }
+            i = k
+            continue
+        }
+        if b[i] == '\'' {
+            if i + 2u64 < n && b[i + 1u64] != '\\' && b[i + 2u64] == '\'' { i += 3u64; continue }
+            if i + 3u64 < n && b[i + 1u64] == '\\' && b[i + 3u64] == '\'' { i += 4u64; continue }
+        }
+        if b[i] == '(' || b[i] == '[' {
+            depth += 1u64
+        } else if (b[i] == ')' || b[i] == ']') && depth > 0u64 {
+            depth -= 1u64
+        }
+        i += 1u64
+    }
+    while code_end > 0u64 && py_is_space(b[code_end - 1u64]) { code_end -= 1u64 }
+    let ends_prog: bool = if code_end > 0u64 && b[code_end - 1u64] == ':' {
+        let k: u64 = code_end - 1u64
+        while k > 0u64 && py_is_space(b[k - 1u64]) { k -= 1u64 }
+        k >= 7u64 && kz_has_at(b, k - 7u64, "program") && (k == 7u64 || !kz_isword(b[k - 8u64]))
+    } else {
+        false
+    }
+    (line[0u64..code_end].clone(), ends_prog)
+}
+
+/// Scans a `.blood` file for check #9b hits, returning `(1-based line, line text)`. In addition to
+/// per-line matching, joins non-comment lines across open `(` / `[` delimiters and trailing
+/// `program:` labels so wrapped spawn calls are detected in bounded linear space.
+priv fn kaizen_py_guard_blood_hits(text: str) -> Vec<(u64, str)> {
+    let hits: Vec<(u64, str)> = []
+    let buf: str = ""
+    let buf_ln: u64 = 0u64
+    let buf_first: str = ""
+    let buf_lines: u64 = 0u64
+    let buf_had_hit: bool = false
+    let depth: u64 = 0u64
+    let ln: u64 = 0u64
+    for raw in kaizen_raw_lines(text) {
+        ln += 1u64
+        let line: str = py_strip_cr(raw)
+        let line_hit: bool = kaizen_py_guard_blood_line_hits(line, ln == 1u64)
+        if line_hit { hits.push((ln, line.clone())) }
+        let ws: u64 = py_skip_ws(line, 0u64)
+        if ws == line.len() || (ws + 1u64 < line.len() && line.byte(ws) == '/' && line.byte(ws + 1u64) == '/') {
+            continue
+        }
+        let (code, ends_prog) = py_blood_code_part(line, mut depth)
+        if buf_lines == 0u64 {
+            if depth > 0u64 || ends_prog {
+                buf = code
+                buf_ln = ln
+                buf_first = line
+                buf_lines = 1u64
+                buf_had_hit = line_hit
+            }
+            continue
+        }
+        if buf.len() + 1u64 + code.len() > PY_JOIN_MAX_BYTES {
+            if buf_lines >= 2u64 && !buf_had_hit && buf.contains("python") && py_match_blood_spawn(buf) {
+                hits.push((buf_ln, buf_first.clone()))
+            }
+            buf = code
+            buf_ln = ln
+            buf_first = line
+            buf_lines = 1u64
+            buf_had_hit = line_hit
+        } else {
+            buf.push(" ")
+            buf.push(code)
+            buf_lines += 1u64
+            if line_hit { buf_had_hit = true }
+        }
+        if depth == 0u64 && !ends_prog {
+            if buf_lines >= 2u64 && !buf_had_hit && buf.contains("python") && py_match_blood_spawn(buf) {
+                hits.push((buf_ln, buf_first.clone()))
+            }
+            buf = ""
+            buf_lines = 0u64
+            buf_had_hit = false
+        }
+    }
+    if buf_lines >= 2u64 && !buf_had_hit && buf.contains("python") && py_match_blood_spawn(buf) {
+        hits.push((buf_ln, buf_first))
+    }
+    hits
+}
+
 /// The active allowlist for check #9b: includes the two `apps/bmqtt` scripts only when
 /// `apps/bmqtt` is a directory (following symlinks, matching `[ -d apps/bmqtt ]`).
 priv fn kaizen_py_guard_allowlist(has_bmqtt: bool) -> Vec<str> {
@@ -394,20 +598,23 @@ priv fn kaizen_check_py_guard(mut t: KaizenTally, root: str, files: [str]) -> Op
                 return .None
             },
         }
-        let is_blood: bool = f.ends_with(".blood")
-        let ln: u64 = 0u64
-        for raw in kaizen_raw_lines(text) {
-            ln += 1u64
-            let line: str = py_strip_cr(raw)
-            let hit: bool = if is_blood {
-                kaizen_py_guard_blood_line_hits(line, ln == 1u64)
-            } else {
-                kaizen_py_guard_line_hits(line)
-            }
-            if hit {
+        if f.ends_with(".blood") {
+            for (ln, line) in kaizen_py_guard_blood_hits(text) {
                 let _ = matched.insert_str_view(f)
                 if !allow_set.contains(f) {
                     fails.push("${f}:${ln}:${line}")
+                }
+            }
+        } else {
+            let ln: u64 = 0u64
+            for raw in kaizen_raw_lines(text) {
+                ln += 1u64
+                let line: str = py_strip_cr(raw)
+                if kaizen_py_guard_line_hits(line) {
+                    let _ = matched.insert_str_view(f)
+                    if !allow_set.contains(f) {
+                        fails.push("${f}:${ln}:${line}")
+                    }
                 }
             }
         }
