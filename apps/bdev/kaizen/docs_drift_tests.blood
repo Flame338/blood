@@ -1,5 +1,4 @@
-/// Unit tests for cumulative per-card include byte and directive-count budgets in
-/// `apps/bdev/kaizen/docs_drift.blood`.
+/// Unit tests for `apps/bdev/kaizen/docs_drift.blood` (check 18) and package version drift (check 19).
 namespace bdev;
 
 priv layer DdtLsFilesProcess(ls_out: str): std.sys.Process needs { std.sys.Process } {
@@ -203,5 +202,87 @@ test "docs drift enforces guide total cap, tracked orphans, anchors, and non-ret
         let tpar_ok: KaizenTally = kaizen_tally()
         assert provide { DdtLsFilesProcess(tracked_z) } { kaizen_check_docs_drift(mut tpar_ok, "/r") } is .Some(_)
         assert tpar_ok.failed == 0u64
+    }
+}
+
+test "kaizen check 19 enforces pkg/otel SDK_VERSION parity with compiler/ir/version.blood" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        // Both files absent: skipped cleanly for minimal synthetic repos.
+        let t_skip = kaizen_tally()
+        assert kz_check_version_drift(mut t_skip, "/r") is .Some(_)
+        assert t_skip.failed == 0u64 && t_skip.out.contains("no compiler/ir/version.blood")
+
+        // Only compiler/ir/version.blood present: fails closed.
+        std.sys.Fs.make_dir_all("/r/compiler/ir")?
+        let ver_ok = "namespace blood;\npub const BLOOD_VERSION_MAJOR: u16 = 0u16\npub const BLOOD_VERSION_MINOR: u16 = 0u16\npub const BLOOD_VERSION_PATCH: u16 = 26u16\npriv const BLOOD_VERSION_PRERELEASE: str = \"\"\n"
+        ddt_write("/r/compiler/ir/version.blood", ver_ok)?
+        let t_miss_otel = kaizen_tally()
+        assert kz_check_version_drift(mut t_miss_otel, "/r") is .Some(_)
+        assert t_miss_otel.failed == 1u64 && t_miss_otel.out.contains("missing pkg/otel/attribute.blood")
+
+        // Matching version (with trailing comment) passes.
+        std.sys.Fs.make_dir_all("/r/pkg/otel")?
+        ddt_write("/r/pkg/otel/attribute.blood", "namespace otel;\npriv const SDK_VERSION: str = \"0.0.26\" // synced\n")?
+        let t_ok = kaizen_tally()
+        assert kz_check_version_drift(mut t_ok, "/r") is .Some(_)
+        assert t_ok.failed == 0u64 && t_ok.out.contains("package version drift (0.0.26)")
+
+        // Only pkg/otel/attribute.blood present: fails closed.
+        std.sys.Fs.remove("/r/compiler/ir/version.blood")?
+        let t_miss_ver = kaizen_tally()
+        assert kz_check_version_drift(mut t_miss_ver, "/r") is .Some(_)
+        assert t_miss_ver.failed == 1u64 && t_miss_ver.out.contains("missing compiler/ir/version.blood")
+        ddt_write("/r/compiler/ir/version.blood", ver_ok)?
+
+        // Mismatch, missing const, pub/bare visibility, duplicate, malformed, escaped/interpolated.
+        let bad_cases: [(str, str); 8] = [
+            ("priv const SDK_VERSION: str = \"0.0.25\"\n", "expected \"0.0.26\""),
+            ("namespace otel;\n", "missing priv const SDK_VERSION"),
+            ("pub const SDK_VERSION: str = \"0.0.26\"\n", "must be declared as priv const"),
+            ("const SDK_VERSION: str = \"0.0.26\"\n", "must be declared as priv const"),
+            ("priv const SDK_VERSION: str = \"0.0.26\"\npriv const SDK_VERSION: str = \"0.0.26\"\n", "duplicate SDK_VERSION"),
+            ("priv const SDK_VERSION:str = \"0.0.26\"\n", "malformed SDK_VERSION"),
+            ("priv const SDK_VERSION: str = \"0.0.26\" junk\n", "unexpected trailing token"),
+            ("priv const SDK_VERSION: str = \"$$V\"\n", "plain unescaped string literal"),
+        ]
+        for (src, needle) in bad_cases {
+            ddt_write("/r/pkg/otel/attribute.blood", src)?
+            let tb = kaizen_tally()
+            assert kz_check_version_drift(mut tb, "/r") is .Some(_)
+            assert tb.failed == 1u64 && tb.out.contains(needle)
+        }
+
+        // Non-empty BLOOD_VERSION_PRERELEASE is included in the expected version.
+        let ver_pre = "pub const BLOOD_VERSION_MAJOR: u16 = 0u16\npub const BLOOD_VERSION_MINOR: u16 = 0u16\npub const BLOOD_VERSION_PATCH: u16 = 27u16\npriv const BLOOD_VERSION_PRERELEASE: str = \"-rc.1\"\n"
+        ddt_write("/r/compiler/ir/version.blood", ver_pre)?
+        ddt_write("/r/pkg/otel/attribute.blood", "priv const SDK_VERSION: str = \"0.0.27\"\n")?
+        let t_pre_bad = kaizen_tally()
+        assert kz_check_version_drift(mut t_pre_bad, "/r") is .Some(_)
+        assert t_pre_bad.failed == 1u64 && t_pre_bad.out.contains("expected \"0.0.27-rc.1\"")
+        ddt_write("/r/pkg/otel/attribute.blood", "priv const SDK_VERSION: str = \"0.0.27-rc.1\"\n")?
+        let t_pre_ok = kaizen_tally()
+        assert kz_check_version_drift(mut t_pre_ok, "/r") is .Some(_)
+        assert t_pre_ok.failed == 0u64
+
+        // Malformed BLOOD_VERSION_PRERELEASE and non-UTF-8 attribute.blood fail closed.
+        let ver_bad_pre = "pub const BLOOD_VERSION_MAJOR: u16 = 0u16\npub const BLOOD_VERSION_MINOR: u16 = 0u16\npub const BLOOD_VERSION_PATCH: u16 = 27u16\npub const BLOOD_VERSION_PRERELEASE: str = \"\"\n"
+        ddt_write("/r/compiler/ir/version.blood", ver_bad_pre)?
+        let t_bad_pre = kaizen_tally()
+        assert kz_check_version_drift(mut t_bad_pre, "/r") is .Some(_)
+        assert t_bad_pre.failed == 1u64 && t_bad_pre.out.contains("must be declared as priv const")
+        ddt_write("/r/compiler/ir/version.blood", ver_ok)?
+        std.sys.Fs.write("/r/pkg/otel/attribute.blood", [0xFFu8])?
+        let t_utf8 = kaizen_tally()
+        assert kz_check_version_drift(mut t_utf8, "/r") is .Some(_)
+        assert t_utf8.failed == 1u64 && t_utf8.out.contains("not valid UTF-8")
+
+        // Non-NotFound I/O error on either file returns .None (exit 2).
+        for blocked in ["attribute.blood", "version.blood"] {
+            let t_io = kaizen_tally()
+            let io_res = provide { PtDenyStatFs(blocked) } {
+                kz_check_version_drift(mut t_io, "/r")
+            }
+            assert io_res is .None
+        }
     }
 }

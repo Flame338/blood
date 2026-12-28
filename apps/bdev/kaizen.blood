@@ -106,6 +106,9 @@ pub fn kaizen_usage() -> str {
         "     or `pkg/ui/app/guide_tests.blood`, which CI compiles. `docs/guide/topics.tsv` rows are valid and",
         "     `compiler/drive/guide_data.blood` stays absent. `pkg/README.md` lists the packages under `pkg/`, except tests and demos, and",
         "     nothing else. Skipped when `docs/README.md` is absent",
+        " 19. package version drift: `priv const SDK_VERSION` in `pkg/otel/attribute.blood` matches",
+        "     `compiler/ir/version.blood` (including `BLOOD_VERSION_PRERELEASE` when declared).",
+        "     Skipped only when both files are absent",
         "Reported always, failing only under --strict:",
         "  9. tracked `.py` files (temporary exceptions below)",
         "",
@@ -804,6 +807,82 @@ priv fn kz_check_source_ext_alias(mut t: KaizenTally, root: str) -> Option<()> n
     .Some(())
 }
 
+priv enum KzVersionFile {
+    Present(str),
+    Absent,
+    Bad(str),
+}
+
+priv fn kz_read_version_file(root: str, rel: str) -> Option<KzVersionFile> needs { std.sys.Fs, std.sys.Stdio } {
+    match move dd_read_include_checked(root, rel, SIG_EXCLUDE_MAX_BYTES) {
+        .Ok(text) => .Some(.Present(move text)),
+        .Err(err) => match err {
+            .Io { kind } => {
+                if kind is std.sys.IoKind.NotFound || kind is std.sys.IoKind.NotDir {
+                    .Some(.Absent)
+                } else {
+                    std.sys.Stdio.eprintln("kaizen-check: package version drift: cannot read ${rel} (${kind})")
+                    .None
+                }
+            },
+            .Symlink | .NotRegular => .Some(.Bad("${rel}: must be a regular non-symlink file")),
+            .TooLarge => .Some(.Bad("${rel}: exceeds ${SIG_EXCLUDE_MAX_BYTES} bytes")),
+            .NotUtf8 => .Some(.Bad("${rel}: is not valid UTF-8")),
+            .InvalidPath => .Some(.Bad("${rel}: invalid path")),
+        },
+    }
+}
+
+/// Check 19: `pkg/otel/attribute.blood`'s `priv const SDK_VERSION` matches
+/// `compiler/ir/version.blood` (reusing `parse_compiler_version`). Skipped only when both files
+/// are absent; unreadable I/O errors return `.None` (exit 2).
+priv fn kz_check_version_drift(mut t: KaizenTally, root: str) -> Option<()> needs { std.sys.Fs, std.sys.Stdio } {
+    let ver_rel: str = "compiler/ir/version.blood"
+    let otel_rel: str = "pkg/otel/attribute.blood"
+    let ver_file: KzVersionFile = kz_read_version_file(root, ver_rel)?
+    let otel_file: KzVersionFile = kz_read_version_file(root, otel_rel)?
+    if ver_file is .Absent && otel_file is .Absent {
+        kz_ok(mut t, "package version drift (no ${ver_rel})")
+        return .Some(())
+    }
+    let fails: Vec<str> = []
+    let expected: Option<str> = match move ver_file {
+        .Present(text) => match parse_compiler_version(text) {
+            .Ok(ver) => match kz_parse_priv_str_const(text, "BLOOD_VERSION_PRERELEASE") {
+                .Ok(pre_opt) => {
+                    let pre: str = pre_opt ?? ""
+                    .Some("${release_version_text(ver)}${pre}")
+                },
+                .Err(msg) => { fails.push("${ver_rel}: ${bdev_escape_diag(msg)}"); .None },
+            },
+            .Err(msg) => { fails.push("${ver_rel}: ${bdev_escape_diag(msg)}"); .None },
+        },
+        .Absent => { fails.push("missing ${ver_rel}"); .None },
+        .Bad(msg) => { fails.push(msg); .None },
+    }
+    let actual: Option<str> = match move otel_file {
+        .Present(text) => match kz_parse_priv_str_const(text, "SDK_VERSION") {
+            .Ok(.Some(v)) => .Some(move v),
+            .Ok(.None) => { fails.push("${otel_rel}: missing priv const SDK_VERSION"); .None },
+            .Err(msg) => { fails.push("${otel_rel}: ${bdev_escape_diag(msg)}"); .None },
+        },
+        .Absent => { fails.push("missing ${otel_rel}"); .None },
+        .Bad(msg) => { fails.push(msg); .None },
+    }
+    if expected is .Some(want) && actual is .Some(got) && got != want {
+        fails.push("${otel_rel}: SDK_VERSION is \"${bdev_escape_diag(got)}\", expected \"${bdev_escape_diag(want)}\" from ${ver_rel}")
+    }
+    if fails.len() > 0u64 {
+        kz_fail(mut t, "package version drift (${fails.len()} problem(s))")
+        kz_show(mut t, fails.view_of(), 20u64)
+        t.out.push("  fix: update SDK_VERSION in ${otel_rel} to match ${ver_rel}\n")
+    } else {
+        let shown: str = expected ?? ""
+        kz_ok(mut t, "package version drift (${bdev_escape_diag(shown)})")
+    }
+    .Some(())
+}
+
 /// Runs every check against the work tree at `root` and returns the exit code.
 pub fn kaizen_run(root: str, flags: KaizenFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let listed: KaizenRun = kaizen_git(["-c", "core.quotepath=false", "ls-files", "-z"], root)
@@ -857,6 +936,8 @@ pub fn kaizen_run(root: str, flags: KaizenFlags) -> u8 needs { std.sys.Fs, std.s
     if kaizen_check_dual_accept(mut t, root) is .None { kz_flush(mut t); return 2u8 }
     kz_flush(mut t)
     if kaizen_check_docs_drift(mut t, root) is .None { kz_flush(mut t); return 2u8 }
+    kz_flush(mut t)
+    if kz_check_version_drift(mut t, root) is .None { kz_flush(mut t); return 2u8 }
     let verdict: (u8, str) = kaizen_verdict(t, flags)
     t.out.push(verdict.1)
     kz_flush(mut t)

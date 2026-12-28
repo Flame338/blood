@@ -416,10 +416,10 @@ test "otlp json encodes non-finite floats per proto3 spec and decodes json parti
     assert bad_r is .Err(_)
 }
 
-test "resource_from_env preserves OTEL_SERVICE_NAME at 128 attributes and tracks dropped count" {
-    // 1. 128 distinct keys plus a duplicate update and an overridden service.name with
-    //    OTEL_SERVICE_NAME set: service.name stays at index 0, k0..k126 are kept, k127 is
-    //    dropped (dropped_attributes_count == 1).
+test "resource_from_env preserves defaults and OTEL_SERVICE_NAME at 128 attributes" {
+    // 1. 128 distinct extra keys plus a duplicate update, a late telemetry.sdk.version override,
+    //    and an overridden service.name with OTEL_SERVICE_NAME set: the 4 standard slots stay at
+    //    indices 0..4, k0..k123 are kept, k124..k127 are dropped (dropped_attributes_count == 4).
     let raw128: std.bytes.Bytes = std.bytes.Bytes.new()
     for i in 0u64..128u64 {
         if i > 0u64 { raw128.push_byte(44u8) }
@@ -428,7 +428,7 @@ test "resource_from_env preserves OTEL_SERVICE_NAME at 128 attributes and tracks
         raw128.push_str("=v")
         raw128.push_u64(i)
     }
-    raw128.push_str(",k0=updated,service.name=ignored,=skip")
+    raw128.push_str(",k0=updated,telemetry.sdk.version=9.9.9,service.name=ignored,=skip")
     let raw128_str: str = raw128.into_str() ?? ""
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("OTEL_RESOURCE_ATTRIBUTES", raw128_str)
@@ -436,51 +436,58 @@ test "resource_from_env preserves OTEL_SERVICE_NAME at 128 attributes and tracks
         let res: Resource = resource_from_env()
         assert res.attributes.len() == 128u64
         assert res.attributes[0u64] == Attribute.str("service.name", "edge-svc")
-        assert res.attributes[1u64] == Attribute.str("k0", "updated")
-        assert res.attributes[127u64] == Attribute.str("k126", "v126")
-        assert res.dropped_attributes_count == 1u32
+        assert res.attributes[1u64] == Attribute.str("telemetry.sdk.name", "blood-otel")
+        assert res.attributes[2u64] == Attribute.str("telemetry.sdk.language", "blood")
+        assert res.attributes[3u64] == Attribute.str("telemetry.sdk.version", "9.9.9")
+        assert res.attributes[4u64] == Attribute.str("k0", "updated")
+        assert res.attributes[127u64] == Attribute.str("k123", "v123")
+        assert res.dropped_attributes_count == 4u32
     }
 
-    // 2. Exactly 127 distinct keys plus overridden service.name and OTEL_SERVICE_NAME:
-    //    overridden service.name is not counted as dropped.
-    let raw127: std.bytes.Bytes = std.bytes.Bytes.new()
-    raw127.push_str("service.name=old")
-    for i in 0u64..127u64 {
-        raw127.push_str(",k")
-        raw127.push_u64(i)
-        raw127.push_str("=v")
-        raw127.push_u64(i)
+    // 2. Exactly 124 distinct extra keys plus overridden service.name and OTEL_SERVICE_NAME:
+    //    4 defaults + 124 extra == 128, and overridden service.name is not counted as dropped.
+    let raw124: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw124.push_str("service.name=old")
+    for i in 0u64..124u64 {
+        raw124.push_str(",k")
+        raw124.push_u64(i)
+        raw124.push_str("=v")
+        raw124.push_u64(i)
     }
-    let raw127_str: str = raw127.into_str() ?? ""
+    let raw124_str: str = raw124.into_str() ?? ""
     provide { std.sys.Env.Test } {
-        std.sys.Env.Test.set("OTEL_RESOURCE_ATTRIBUTES", raw127_str)
+        std.sys.Env.Test.set("OTEL_RESOURCE_ATTRIBUTES", raw124_str)
         std.sys.Env.Test.set("OTEL_SERVICE_NAME", "exact-svc")
         let res: Resource = resource_from_env()
         assert res.attributes.len() == 128u64
         assert res.attributes[0u64] == Attribute.str("service.name", "exact-svc")
-        assert res.attributes[127u64] == Attribute.str("k126", "v126")
+        assert res.attributes[127u64] == Attribute.str("k123", "v123")
         assert res.dropped_attributes_count == 0u32
     }
 
-    // 3. Empty OTEL_SERVICE_NAME keeps service.name from OTEL_RESOURCE_ATTRIBUTES, and
-    //    extra distinct keys beyond 128 are counted in dropped_attributes_count.
-    let raw130: std.bytes.Bytes = std.bytes.Bytes.new()
-    raw130.push_str("service.name=from-attrs")
-    for i in 0u64..129u64 {
-        raw130.push_str(",k")
-        raw130.push_u64(i)
-        raw130.push_str("=v")
-        raw130.push_u64(i)
+    // 3. Empty or OWS-only OTEL_SERVICE_NAME keeps a late service.name from
+    //    OTEL_RESOURCE_ATTRIBUTES, and extra distinct keys beyond 124 are counted as dropped.
+    let raw126: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..126u64 {
+        if i > 0u64 { raw126.push_byte(44u8) }
+        raw126.push_str("k")
+        raw126.push_u64(i)
+        raw126.push_str("=v")
+        raw126.push_u64(i)
     }
-    let raw130_str: str = raw130.into_str() ?? ""
-    provide { std.sys.Env.Test } {
-        std.sys.Env.Test.set("OTEL_RESOURCE_ATTRIBUTES", raw130_str)
-        std.sys.Env.Test.set("OTEL_SERVICE_NAME", "")
-        let res: Resource = resource_from_env()
-        assert res.attributes.len() == 128u64
-        assert res.attributes[0u64] == Attribute.str("service.name", "from-attrs")
-        assert res.attributes[127u64] == Attribute.str("k126", "v126")
-        assert res.dropped_attributes_count == 2u32
+    raw126.push_str(",service.name=from-attrs")
+    let raw126_str: str = raw126.into_str() ?? ""
+    for blank in ["", " \t "] {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("OTEL_RESOURCE_ATTRIBUTES", raw126_str)
+            std.sys.Env.Test.set("OTEL_SERVICE_NAME", blank)
+            let res: Resource = resource_from_env()
+            assert res.attributes.len() == 128u64
+            assert res.attributes[0u64] == Attribute.str("service.name", "from-attrs")
+            assert res.attributes[1u64] == Attribute.str("telemetry.sdk.name", "blood-otel")
+            assert res.attributes[127u64] == Attribute.str("k123", "v123")
+            assert res.dropped_attributes_count == 2u32
+        }
     }
 }
 
@@ -558,16 +565,82 @@ test "parse_timeout_env accepts positive bounded millis and rejects invalid valu
 
 test "resource_from_env parses standard OTEL env vars and skips malformed entries leniently" {
     provide { std.sys.Env.Test } {
+        // Unset env returns the four Resource.standard() defaults.
+        let unset: Resource = resource_from_env()
+        assert unset == Resource.standard()
+        assert !SDK_VERSION.is_empty()
+        assert unset.attributes == [
+            Attribute.str("service.name", "unknown_service"),
+            Attribute.str("telemetry.sdk.name", "blood-otel"),
+            Attribute.str("telemetry.sdk.language", "blood"),
+            Attribute.str("telemetry.sdk.version", SDK_VERSION),
+        ]
+
+        // OWS-only OTEL_SERVICE_NAME keeps the unknown_service fallback when attrs omit it.
+        std.sys.Env.Test.set("OTEL_SERVICE_NAME", " \t ")
+        assert resource_from_env().attributes[0u64] == Attribute.str("service.name", "unknown_service")
+
+        // OWS-trimmed OTEL_SERVICE_NAME overrides service.name; telemetry.sdk.* overrides in place.
         std.sys.Env.Test.set(
             "OTEL_RESOURCE_ATTRIBUTES",
-            " , service.name=old, missing_eq, =empty_key, deployment.environment = staging%20eu+1 , ",
+            " , service.name=old, telemetry.sdk.name=custom-sdk, missing_eq, =empty_key, deployment.environment = staging%20eu+1 , ",
         )
-        std.sys.Env.Test.set("OTEL_SERVICE_NAME", "billing-api")
+        std.sys.Env.Test.set("OTEL_SERVICE_NAME", " \tbilling-api  ")
         let res: Resource = resource_from_env()
-        assert res.attributes.len() == 2u64
-        assert res.attributes[0u64] == Attribute.str("service.name", "billing-api")
-        assert res.attributes[1u64] == Attribute.str("deployment.environment", "staging eu+1")
+        assert res.attributes == [
+            Attribute.str("service.name", "billing-api"),
+            Attribute.str("telemetry.sdk.name", "custom-sdk"),
+            Attribute.str("telemetry.sdk.language", "blood"),
+            Attribute.str("telemetry.sdk.version", SDK_VERSION),
+            Attribute.str("deployment.environment", "staging eu+1"),
+        ]
         assert res.dropped_attributes_count == 0u32
+    }
+}
+
+test "Resource.merge applies updating precedence, schema_url rules, and saturating drop counts" {
+    let base = Resource {
+        attributes: [
+            Attribute.str("service.name", "unknown_service"),
+            Attribute.str("env", "dev"),
+            Attribute.str("", "ignored"),
+            Attribute.str("env", "stage"),
+        ],
+        schema_url: "https://opentelemetry.io/schemas/1.26.0",
+        dropped_attributes_count: std.u32.MAX - 1u32,
+    }
+    let upd = Resource {
+        attributes: [
+            Attribute.str("service.name", "checkout"),
+            Attribute.str("env", ""),
+            Attribute.str("region", "us-east"),
+            Attribute.str("", "also-ignored"),
+        ],
+        schema_url: "",
+        dropped_attributes_count: 5u32,
+    }
+    let merged = base.merge(move upd)
+    assert merged.attributes == [
+        Attribute.str("service.name", "checkout"),
+        Attribute.str("env", ""),
+        Attribute.str("region", "us-east"),
+    ]
+    assert merged.schema_url == "https://opentelemetry.io/schemas/1.26.0"
+    assert merged.dropped_attributes_count == std.u32.MAX
+
+    // schema_url: empty base takes updating; equal stays; conflict clears to "" without trapping.
+    let s1 = "https://opentelemetry.io/schemas/1.26.0"
+    let s2 = "https://opentelemetry.io/schemas/1.27.0"
+    assert Resource.empty().merge(Resource.new([], s1)).schema_url == s1
+    assert Resource.new([], s1).merge(Resource.new([], s1)).schema_url == s1
+    assert Resource.new([], s1).merge(Resource.new([], s2)).schema_url == ""
+
+    // Explicit overlay after resource_from_env preserves explicit service.name and SDK defaults.
+    provide { std.sys.Env.Test } {
+        let with_explicit = resource_from_env().merge(Resource.with_service_name("orders"))
+        assert with_explicit.attributes.len() == 4u64
+        assert with_explicit.attributes[0u64] == Attribute.str("service.name", "orders")
+        assert with_explicit.attributes[1u64] == Attribute.str("telemetry.sdk.name", "blood-otel")
     }
 }
 
