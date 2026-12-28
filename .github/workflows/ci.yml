@@ -276,10 +276,11 @@ jobs:
           if [ "$grep_rc" -gt 1 ]; then
             fail_closed "Scope doc-filter failed with exit $grep_rc"
           fi
-          # Exclude inferred .Test-batch .blood files under pkg/ (matching is_test_file_path in
-          # compiler/drive_core/workspace/manifest.blood; no pkg/ manifest declares custom batches)
-          # for gates that only consume pkg/ as production code (everyday-bench, clean-room).
-          # Never matches package.blood; apps-check still checks and runs every touched pkg/ test.
+          # Exclude inferred .Test-batch .blood files under pkg/ (conservative subset of
+          # is_test_file_path in compiler/drive_core/workspace/manifest.blood; omits non-suffixed
+          # files under tests/ so a nested package.blood is never masked; no pkg/ manifest declares
+          # custom batches) for gates that only consume pkg/ as production code (everyday-bench,
+          # clean-room). apps-check still checks and runs every touched pkg/ test.
           PKG_TEST_FILE_RE='^pkg/(.*/)?([^/]*_(tests|test|spec)|tests)\.blood$'
           NO_PKG_TEST_FILE="$SCOPE_TMP/no-pkg-test.z"
           grep_rc=0
@@ -304,7 +305,7 @@ jobs:
           # test-only edits are checked and run by apps-check (bdev ci pkg-tests --all-reaching).
           # pkg/toml/ stays in OUT_COMPILER because compiler-build's smoke-real-pkg.sh executes
           # pkg/toml's tests (minimum count, Pure verdict caching, and VM engine).
-          BOOTSTRAP_PKG_TEST_ONLY_RE='^pkg/(binfmt|core|diff)/(.*/)?([^/]*_(tests|test|spec)|tests)\.blood$'
+          BOOTSTRAP_PKG_PREFIX_RE='^pkg/(binfmt|core|diff)/'
           COMPILER_COVERED_OR_PROD_RE='^(compiler/eval/interp_test\.blood$|compiler/(query|store_v2|dev_arm64|dev_x64|asm)/|compiler/drive/query_v2_tests\.blood$|compiler/own/strict_tests\.blood$|std/core_tests\.blood$|compiler/emit/dev_(x64|routes)_tests\.blood$|compiler/drive/test_plan_k2_cohort_x64_tests\.blood$|compiler/drive/skill_drift_tests\.blood$)'
           while IFS= read -r -d '' f; do
             if [[ "$f" =~ $COMPILER_SCOPE_RE ]]; then
@@ -312,7 +313,7 @@ jobs:
                 OUT_PR_TESTS=true
               elif [[ "$f" =~ $COMPILER_TEST_ONLY_RE ]] && ! [[ "$f" =~ $COMPILER_COVERED_OR_PROD_RE ]]; then
                 OUT_PR_TESTS=true
-              elif [[ "$f" =~ $BOOTSTRAP_PKG_TEST_ONLY_RE ]]; then
+              elif [[ "$f" =~ $BOOTSTRAP_PKG_PREFIX_RE ]] && [[ "$f" =~ $PKG_TEST_FILE_RE ]]; then
                 OUT_WORKSPACE_PKG=true
               else
                 OUT_COMPILER=true

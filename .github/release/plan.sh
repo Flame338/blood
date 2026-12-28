@@ -15,7 +15,8 @@ long=$(jq -r 'to_entries[] | select((.value.summary | length) >= 80) | .key' .gi
 
 if [ "$want" = changed ]; then
   raw_changed=$(git diff --name-only --no-renames HEAD^1 HEAD)
-  # Match release-tool.yml: test-only .blood files (inferred .Test batches) and Markdown under
+  # Match release-tool.yml: suffixed test-only .blood files (conservative subset of inferred
+  # .Test batches; omits non-suffixed files under tests/) and Markdown under
   # apps/ and pkg/ never enter release archives (tools/win-release-readme.md stays included).
   filter_rc=0
   changed=$(LC_ALL=C grep -Ev '^(apps|pkg)/((.*/)?([^/]*_(tests|test|spec)|tests)\.blood$|.*\.md$)' <<< "$raw_changed") || filter_rc=$?
