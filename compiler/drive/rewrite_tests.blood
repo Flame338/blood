@@ -1618,3 +1618,169 @@ test "rewrite migration guards cross-package private capture, scoped merge maski
         assert b2b_read(rws, "app/cap_decl.blood").contains("pub fn old_dbg")
     }
 }
+
+test "rewrite gates open-dot notes by enclosing package deps, dedupes per line, and groups text" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        // Multi-member workspace: `pure` has zero deps and calls common method names while sibling
+        // `app` depends on `ui`, `http`, and `walk`.
+        let tmp = std.r#test.TempDir.with_prefix("blood-rewrite-dep-gate")?
+        defer { let _ = try tmp.close() }
+        let ws = tmp.path.clone()
+        b2b_put(ws, "workspace.blood", "Workspace { members: [\"std\", \"pkg/ui\", \"pkg/motion\", \"pkg/http\", \"pkg/walk\", \"pure\", \"app\"] }\n")
+        b2b_put(ws, "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
+        b2b_put(ws, "std/core.blood", "namespace std\npub struct Bits {}\npub fn Bits.is_empty(b: Bits) -> bool { let _ = b; true }\npub fn std_use(b: Bits) -> bool { b.empty() }\n")
+        b2b_put(ws, "pkg/motion/package.blood", "Package { name: \"motion\" }\n")
+        b2b_put(ws, "pkg/motion/lib.blood", "namespace motion\npub struct Odometer {}\npub fn Odometer.set(o: Odometer, v: u64) { let _ = o; let _ = v }\n")
+        b2b_put(ws, "pkg/ui/package.blood", "Package { name: \"ui\", deps: [Dep { name: \"motion\" }] }\n")
+        b2b_put(ws, "pkg/ui/lib.blood", "namespace ui\npub struct Sel {}\npub fn Sel.end(s: Sel) -> u64 { let _ = s; 0 }\npub fn Sel.is_empty(s: Sel) -> bool { let _ = s; true }\npub fn ui_self(s: Sel) -> bool { s.empty() }\n")
+        b2b_put(ws, "pkg/http/package.blood", "Package { name: \"http\" }\n")
+        b2b_put(ws, "pkg/http/lib.blood", "namespace http\npub struct Client {}\n")
+        b2b_put(ws, "pkg/walk/package.blood", "Package { name: \"walk\" }\n")
+        b2b_put(ws, "pkg/walk/lib.blood", "namespace walk\npub struct Walk {}\npub fn Walk.step(w: Walk) -> u64 { let _ = w; 0 }\n")
+        b2b_put(ws, "pure/package.blood", "Package { name: \"pure\", caps: [] }\n")
+        b2b_put(ws, "pure/lib.blood", """
+            namespace pure
+            pub struct Box {}
+            pub fn Box.set(b: Box, v: u64) { let _ = b; let _ = v }
+            pub fn Box.end(b: Box) -> u64 { let _ = b; 0 }
+            pub fn Box.empty(b: Box) -> bool { let _ = b; true }
+            pub fn Box.raw(b: Box) -> u64 { let _ = b; 0 }
+            pub fn Box.next(b: Box) -> u64 { let _ = b; 0 }
+            pub fn Box.close(b: Box) { let _ = b }
+            pub fn run(b: Box) {
+                b.set(1u64)
+                let _ = b.end()
+                let _ = b.empty()
+                let _ = b.raw()
+                let _ = b.next()
+                b.close()
+            }
+        """)
+        b2b_put(ws, "app/package.blood", "Package { name: \"app\", deps: [Dep { name: \"ui\" }, Dep { name: \"http\" }, Dep { name: \"walk\" }] }\n")
+        b2b_put(ws, "app/main.blood", """
+            namespace app
+            pub struct Local {}
+            pub fn run(x: Local) {
+                x.set(1u64)
+                let _ = x.end()
+                let _ = x.empty()
+                let _ = x.next()
+                x.close(); x.close()
+                x.close()
+            }
+        """)
+        let mig = blood.rewrite.Migration.parse("""
+            Migration {
+                to: "0.0.26"
+                rules: [
+                    .Rename { from: "ui.Odometer", to: "motion.Odometer", origin: .Blood }
+                    .Rename { from: "ui.Odometer.set", to: "motion.Odometer.set", origin: .Blood }
+                    .Rename { from: "ui.FieldSel", to: "ui.Sel", origin: .Blood }
+                    .Rename { from: "ui.FieldSel.end", to: "ui.Sel.end", origin: .Blood }
+                    .Rename { from: "ui.FieldSel.empty", to: "ui.Sel.is_empty", origin: .Blood }
+                    .Rename { from: "walk.RawWalk", to: "walk.Walk", origin: .Blood }
+                    .Rename { from: "walk.RawWalk.next", to: "walk.Walk.step", origin: .Blood }
+                    .Note { symbol: "http.Pool", message: "use http.Client", origin: .Blood }
+                    .Note { symbol: "http.Pool.close", message: "removed; use http.Client", origin: .Blood }
+                    .Note { symbol: "ui.Color", message: "moved", origin: .Blood }
+                    .Note { symbol: "ui.Color.raw", message: "use to_u32", origin: .Blood }
+                ]
+            }
+        """)?
+        let disk = blood.drive_core.system_disk()
+        let lib = QueryStd {}
+        let pol: RetiredPolicy = .OverlayExternal { allow_absent_std_dest: false }
+        let .Ok(disc) = discover_rewrite_program(mut disk, ws) else { assert false; return }
+        let .Ok(rp) = build_rewrite_plan_with_std(mut disk, ws, move disc, lib, "0.0.25 -> 0.0.26", mig, .None, [], .Compact, pol) else { assert false; return }
+        assert rp.blocked.len() == 0
+        // Zero-dep sibling, `std/`, and declaring package `pkg/ui` emit zero open-dot notes.
+        assert !rp.files.contains("pure/lib.blood")
+        assert !rp.files.contains("std/core.blood")
+        assert !rp.files.contains("pkg/ui/lib.blood")
+        // Dependent sibling `app` gets only the non-paired member notes, deduped per line
+        // (`x.close(); x.close()` on line 8 collapses to 1, plus 1 on line 9).
+        let .Some(apf) = rp.files.get_cloned("app/main.blood") else { assert false; return }
+        let syms: Vec<str> = [n.symbol.clone() for n in apf.notes]
+        syms.sort()
+        assert syms == ["http.Pool.close", "http.Pool.close", "ui.FieldSel.empty", "walk.RawWalk.next"]
+
+        // `OpenDotGate`: transitive external dep via `PackageLock` (even when external
+        // `PkgMeta.deps` is empty), phantom overlay suppression (`from_origin is .None`),
+        // `std` self-skip, ad-hoc `.Workspace` self-keep, and unowned-file fail-open.
+        let p_std = blood.PkgMeta { id: blood.PackageId.of_root("std"), trust: .Std, allow_ffi: false, root: "std", entry: "", name: "std" }
+        let p_app = blood.PkgMeta { id: blood.PackageId.of_root("app"), trust: .User, allow_ffi: false, root: "app", entry: "", name: "app", deps: ["ext_mid", "ui.tokens"] }
+        let p_tui_user = blood.PkgMeta { id: blood.PackageId.of_root("tu"), trust: .User, allow_ffi: false, root: "tu", entry: "", name: "tu", deps: ["tui"] }
+        let p_pure = blood.PkgMeta { id: blood.PackageId.of_root("pure"), trust: .User, allow_ffi: false, root: "pure", entry: "", name: "pure" }
+        let p_mid = blood.PkgMeta { id: blood.PackageId.of_root(".blood/pkgs/mid"), trust: .User, allow_ffi: false, is_external: true, root: ".blood/pkgs/mid", entry: "", name: "ext_mid" }
+        let p_leaf = blood.PkgMeta { id: blood.PackageId.of_root(".blood/pkgs/leaf"), trust: .User, allow_ffi: false, is_external: true, root: ".blood/pkgs/leaf", entry: "", name: "ext_leaf" }
+        let p_tok = blood.PkgMeta { id: blood.PackageId.of_root(".blood/pkgs/tok"), trust: .User, allow_ffi: false, is_external: true, root: ".blood/pkgs/tok", entry: "", name: "ui.tokens" }
+        let g_pkgs: Vec<blood.PkgMeta> = [p_std.clone(), p_app.clone(), p_tui_user.clone(), p_pure.clone(), p_mid.clone(), p_leaf.clone(), p_tok.clone()]
+        let g_lock = blood.drive_core.PackageLock {
+            deps: [
+                blood.drive_core.LockedDep { name: "ext_mid", url: "https://github.com/anomalyco/blood", hash: "0", deps: ["ext_leaf"] },
+                blood.drive_core.LockedDep { name: "ext_leaf", url: "https://github.com/anomalyco/blood", hash: "0", deps: [] },
+                blood.drive_core.LockedDep { name: "ui.tokens", url: "https://github.com/anomalyco/blood", hash: "0", deps: [] },
+            ],
+        }
+        let g_origins = build_package_origins_from_lock(g_pkgs.view_of(), Map.new(), .Some(g_lock.clone()))
+        let g_ret = RetiredExternals {}
+        g_ret.origins.insert("tui.Color.raw", .Blood)
+        g_ret.origins.insert("ext_leaf.Item.close", .Blood)
+        g_ret.origins.insert("std.Bits.empty", .Std)
+        let g_mig = blood.rewrite.Migration.parse("""
+            Migration {
+                rules: [
+                    .Rename { from: "tui.Color.raw", to: "ui.tokens.Color.raw", origin: .Blood }
+                    .Note { symbol: "ext_leaf.Item.close", message: "closed", origin: .Blood }
+                    .Note { symbol: "std.Bits.empty", message: "use is_empty", origin: .Std }
+                    .Note { symbol: "app.Own.old", message: "use new" }
+                ]
+            }
+        """)?
+        let gate_rel = build_open_dot_gate(g_pkgs, Map.new(), g_origins, .Some(g_lock.clone()), .Std, g_ret, g_mig, .SkipAll) { full =>
+            if full == "app.Own.old" { .Some(.Some("app/own.blood")) } else { .None }
+        }
+        // Phantom overlay `tui.Color.raw`: suppressed in `app` (depends on `ui.tokens`, not `tui`)
+        // and `pure`, kept in `tu` (declares `tui` dep) and in an unowned standalone path.
+        assert !open_dot_gate_allows(gate_rel, g_pkgs, "app/main.blood", "tui.Color.raw")
+        assert !open_dot_gate_allows(gate_rel, g_pkgs, "pure/lib.blood", "tui.Color.raw")
+        assert open_dot_gate_allows(gate_rel, g_pkgs, "tu/main.blood", "tui.Color.raw")
+        assert open_dot_gate_allows(gate_rel, g_pkgs, "standalone/script.blood", "tui.Color.raw")
+        // Transitive external dep `app -> ext_mid -> ext_leaf` preserved via `PackageLock`.
+        assert open_dot_gate_allows(gate_rel, g_pkgs, "app/main.blood", "ext_leaf.Item.close")
+        assert !open_dot_gate_allows(gate_rel, g_pkgs, "pure/lib.blood", "ext_leaf.Item.close")
+        // `std` skipped inside `std/`, kept elsewhere.
+        assert !open_dot_gate_allows(gate_rel, g_pkgs, "std/core.blood", "std.Bits.empty")
+        assert open_dot_gate_allows(gate_rel, g_pkgs, "pure/lib.blood", "std.Bits.empty")
+        // Declaring package skipped for `--to`, kept for ad-hoc `.Workspace` rules.
+        assert !open_dot_gate_allows(gate_rel, g_pkgs, "app/main.blood", "app.Own.old")
+        let gate_adhoc = build_open_dot_gate(g_pkgs, Map.new(), g_origins, .Some(g_lock), .Std, g_ret, g_mig, .KeepWorkspace) { full =>
+            if full == "app.Own.old" { .Some(.Some("app/own.blood")) } else { .None }
+        }
+        assert open_dot_gate_allows(gate_adhoc, g_pkgs, "app/main.blood", "app.Own.old")
+        assert !open_dot_gate_allows(gate_adhoc, g_pkgs, "pure/lib.blood", "app.Own.old")
+
+        // Grouped human-text output and flat `--json` `notes` schema with same-line dedup.
+        let rdir = std.r#test.TempDir.with_prefix("blood-rewrite-grp-rules")?
+        defer { let _ = try rdir.close() }
+        let gws_tmp = std.r#test.TempDir.with_prefix("blood-rewrite-grp-ws")?
+        defer { let _ = try gws_tmp.close() }
+        let gws = gws_tmp.path.clone()
+        b2b_put(gws, "package.blood", "Package { name: \"gapp\" }\n")
+        b2b_put(gws, "a.blood", "namespace gapp\npub fn gone() -> u64 { 1 }\npub fn f() -> u64 {\n    let x = gone() + gone()\n    x + gone()\n}\n")
+        b2b_put(gws, "b.blood", "namespace gapp\npub fn g() -> u64 { gone() }\n")
+        let grp_rules = "Migration { rules: [.Note { symbol: \"gapp.gone\", message: \"use fresh\" }] }\n"
+        let tty_res = run_rules_text(mut disk, gws, rdir.path, "grp.blood", grp_rules, .Tty, .DryRun)
+        assert tty_res.code == 0
+        assert tty_res.text.contains("notes (not edited automatically):\n  gapp.gone: use fresh\n    a.blood:4:13\n    a.blood:5:9\n    b.blood:2:21\n")
+        assert tty_res.text.contains("0 files would change, 3 notes.")
+        let json_res = run_rules_text(mut disk, gws, rdir.path, "grp.blood", grp_rules, .Json, .DryRun)
+        assert json_res.code == 0
+        let parsed = std.json.decode<RewriteSummaryJson>(json_res.text)?
+        assert parsed.notes.len() == 3
+        assert parsed.notes[0].path == "a.blood" && parsed.notes[0].line == 4 && parsed.notes[0].col == 13 && parsed.notes[0].symbol == "gapp.gone" && parsed.notes[0].message == "use fresh"
+        assert parsed.notes[1].path == "a.blood" && parsed.notes[1].line == 5 && parsed.notes[1].col == 9
+        assert parsed.notes[2].path == "b.blood" && parsed.notes[2].line == 2 && parsed.notes[2].col == 21
+    }
+}

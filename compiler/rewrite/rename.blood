@@ -15,7 +15,7 @@
 ///    edits change, callers re-stage and re-verify once more against the updated `NameProjector`.
 ///
 /// Scope: `RefSite` covers resolve-time references, not `@derive(...)` trait arguments or
-/// type-directed `x.method()` calls (paired owner-plus-companion `.Move`s stay allowed; other
+/// type-directed `x.method()` calls (paired owner-plus-companion `.Move`/`.Merge`s stay allowed; other
 /// calls report `blocked` for local moves and `notes` otherwise). `quote` template paths and
 /// `@deriver(..., outputs: ["impl ..."])` trait paths are recorded as `.ObserveOnly`: never edited
 /// directly, blocked/noted when targeted, and checked as opaque spans for capture.
@@ -103,6 +103,28 @@ pub struct Migration.FilePlan {
     priv candidates: Vec<CandidateEdit> = []
     priv orig_items: Vec<OrigItem> = []
     priv capture_items: Vec<u64> = []
+    priv open_dot_notes: std.BTreeSet<Migration.Note> = std.BTreeSet.new()
+}
+
+/// Drop untyped receiver-dot-call notes recorded by [[Migration.Plan.scan_file]] for which
+/// `keep(note.symbol)` returns `false`. Direct reference notes and blockers are untouched.
+pub fn Migration.FilePlan.retain_open_dot_notes(mut file: Migration.FilePlan, keep: str -> bool) {
+    if file.open_dot_notes.len() == 0 { return }
+    let old = std.mem.take(mut file.notes)
+    let kept: Vec<Migration.Note> = Vec.with_capacity(old.len())
+    let kept_dots: std.BTreeSet<Migration.Note> = std.BTreeSet.new()
+    for n in move old {
+        if file.open_dot_notes.contains(n) {
+            if keep(n.symbol) {
+                let _ = kept_dots.insert(n.clone())
+                kept.push(move n)
+            }
+        } else {
+            kept.push(move n)
+        }
+    }
+    file.notes = move kept
+    file.open_dot_notes = move kept_dots
 }
 
 @derive(Copy, Eq)
@@ -167,16 +189,28 @@ priv struct OrigItem {
     priv def_bytes: Option<Vec<u8>>
 }
 
-priv struct Findings { priv notes: Vec<Migration.Note> = [], priv blocked: Vec<Migration.Note> = [] }
+priv struct Findings {
+    priv notes: Vec<Migration.Note> = []
+    priv blocked: Vec<Migration.Note> = []
+    priv open_dot_notes: std.BTreeSet<Migration.Note> = std.BTreeSet.new()
+}
 
 priv fn Findings.note(mut f: Findings, at: u64, symbol: str, message: str) {
     f.notes.push(Migration.Note { at: .Some(at), symbol: symbol.clone(), message: message.clone() })
+}
+priv fn Findings.dot_note(mut f: Findings, at: u64, symbol: str, message: str) {
+    let n = Migration.Note { at: .Some(at), symbol: symbol.clone(), message: message.clone() }
+    let _ = f.open_dot_notes.insert(n.clone())
+    f.notes.push(move n)
 }
 priv fn Findings.block(mut f: Findings, at: u64, symbol: str, message: str) {
     f.blocked.push(Migration.Note { at: .Some(at), symbol: symbol.clone(), message: message.clone() })
 }
 priv fn Findings.skip(mut f: Findings, entry: RenameEntry, at: u64, message: str) {
     if is_local_move(entry) { f.block(at, entry.from, message) } else { f.note(at, entry.from, message) }
+}
+priv fn Findings.dot_skip(mut f: Findings, entry: RenameEntry, at: u64, message: str) {
+    if is_local_move(entry) { f.block(at, entry.from, message) } else { f.dot_note(at, entry.from, message) }
 }
 
 priv struct ScanState {
@@ -436,7 +470,7 @@ pub fn Migration.Plan.scan_file(
     Migration.FilePlan {
         edits, notes: sort_dedup(move sink.notes), blocked: sort_dedup(move sink.blocked),
         moved_decls, decl_sites: st.decl_sites, has_local_edit,
-        candidates: deduped, orig_items, capture_items,
+        candidates: deduped, orig_items, capture_items, open_dot_notes: sink.open_dot_notes,
     }
 }
 
@@ -992,10 +1026,11 @@ priv fn stranded_dot_owner_rule(plan: Migration.Plan, dc: blood.DotCandidate) ->
     let .Some(ori) = plan.renames.get_cloned(hash) else { return .None }
     let oe = plan.rename_list[ori]
     if oe.mode is .Blocked { return .None }
-    let want = "${oe.to}.${dc.member}"
     if plan.renames.get_cloned(dc.target) is .Some(tri) {
         let te = plan.rename_list[tri]
-        if !(te.mode is .Blocked) && canon_dest_key(te.to) == canon_dest_key(want) { return .None }
+        // Any non-blocked member rename reports its own destination; keep the owner finding only
+        // when a local `.Move` owner would otherwise lose its blocker to a non-`.Move` member.
+        if !(te.mode is .Blocked) && (!is_local_move(oe) || is_local_move(te)) { return .None }
     }
     .Some(ori)
 }
@@ -1036,25 +1071,27 @@ priv fn collect_open_dot_notes(
             if seen_targets.insert(dc.target) {
                 if plan.renames.get_cloned(dc.target) is .Some(ri) {
                     let e = plan.rename_list[ri]
-                    let paired = e.mode is .Move && dc.owner is .Nominal { hash }
+                    let paired = e.mode is .Move | .Merge && dc.owner is .Nominal { hash }
                         && plan.renames.get_cloned(hash) is .Some(ori)
-                        && plan.rename_list[ori].mode is .Move
+                        && plan.rename_list[ori].mode is .Move | .Merge
+                        && (e.scope is .External || plan.rename_list[ori].mode == e.mode)
                         && plan.rename_list[ori].scope == e.scope
                         && canon_dest_key(e.to) == canon_dest_key("${plan.rename_list[ori].to}.${dc.member}")
                     if !(e.mode is .Blocked) && !paired {
-                        st.sink.skip(e, at, "receiver dot call `.$member(...)` may target `${e.from_spell}` (rename to `${e.to_spell}` needs type-directed resolution)")
+                        st.sink.dot_skip(e, at, "receiver dot call `.$member(...)` may target `${e.from_spell}` (rename to `${e.to_spell}` needs type-directed resolution)")
                     }
                 }
                 if plan.notes.get_view(dc.target) is .Some(nlist) {
                     for ne in nlist.view_of() {
-                        st.sink.note(at, ne.symbol, "receiver dot call `.$member(...)` may target `${ne.symbol}`: ${ne.message}")
+                        st.sink.dot_note(at, ne.symbol, "receiver dot call `.$member(...)` may target `${ne.symbol}`: ${ne.message}")
                     }
                 }
             }
             if stranded_dot_owner_rule(plan, dc) is .Some(ori) {
-                if seen_owners.insert(ori) {
-                    let oe = plan.rename_list[ori]
-                    st.sink.skip(oe, at, "receiver dot call `.$member(...)` may rely on companion `${oe.from_spell}.$member` (rename it to `${oe.to_spell}.$member` as well)")
+                let oe = plan.rename_list[ori]
+                let shadowed_by_method_note = !is_local_move(oe) && plan.notes.contains(dc.target)
+                if !shadowed_by_method_note && seen_owners.insert(ori) {
+                    st.sink.dot_skip(oe, at, "receiver dot call `.$member(...)` may rely on companion `${oe.from_spell}.$member` (rename it to `${oe.to_spell}.$member` as well)")
                 }
             }
         }

@@ -923,3 +923,117 @@ test "migration rename observes quote and @deriver refs without rewriting them" 
     let (ok_out, ok_n, ok_b) = run_plan_fixture("Migration { rules: [.Rename { from: \"app.drv\", to: \"app.new_drv\" }, .Rename { from: \"app.P\", to: \"app.Q\" }, .Rename { from: \"app.old\", to: \"app.fresh\" }] }", "namespace app\n@deriver(drv, outputs: [\"struct {T}P\", \"impl Keep for {T}P\"])\npub trait P {}\npub fn g(mut b: u64, v: u64) { let _ = quote { pkg.call(..$$(old())) }; let _ = quote { let x: Keep<$$(old())> = $$v; x } }\n", names, origins, ext)?
     assert ok_b.len() == 0 && ok_n.len() == 0 && ok_out.contains("@deriver(new_drv,") && ok_out.contains("pub trait Q {}") && ok_out.contains("pkg.call(..$$(fresh()))") && ok_out.contains("Keep<$$(fresh())>")
 }
+
+test "migration open-dot notes suppress paired merges, contradictory owners, and shadowed owners" {
+    let origins: Map<str, Migration.Origin> = Map.new()
+
+    // Paired external `.Merge` (both `to` symbols already live) suppresses the `.set()` note.
+    let pm_names = test_names([
+        "ui.Odometer", "ui.Odometer.set", "motion.Odometer", "motion.Odometer.set",
+        "ui.Stay", "ui.Stay.foo", "other.foo",
+        "ui.Sel", "ui.Sel.empty", "ui.Sel.gone", "doc.Sel", "doc.Sel.is_empty",
+    ])
+    let pm_ext: Set<str> = Set.new()
+    for s in [
+        "ui.Odometer", "ui.Odometer.set", "motion.Odometer", "motion.Odometer.set",
+        "ui.Stay", "ui.Stay.foo", "other.foo",
+        "ui.Sel", "ui.Sel.empty", "ui.Sel.gone", "doc.Sel", "doc.Sel.is_empty",
+    ] { let _ = pm_ext.insert(s.clone()) }
+    let pm_src = "namespace app\npub fn f(o: ui.Odometer, s: ui.Stay, x: ui.Sel) {\n    let _ = o.set(1u64)\n    let _ = s.foo()\n    let _ = x.empty()\n    let _ = x.gone()\n}\n"
+    let (_, pm_notes, pm_blk) = run_plan_fixture("""
+        Migration {
+            rules: [
+                .Rename { from: "ui.Odometer", to: "motion.Odometer" }
+                .Rename { from: "ui.Odometer.set", to: "motion.Odometer.set" }
+                .Rename { from: "ui.Stay.foo", to: "other.foo" }
+                .Rename { from: "ui.Sel", to: "doc.Sel" }
+                .Rename { from: "ui.Sel.empty", to: "doc.Sel.is_empty" }
+                .Note { symbol: "ui.Sel.gone", message: "removed; use Option" }
+            ]
+        }
+    """, pm_src, pm_names, origins, pm_ext)?
+    assert pm_blk.len() == 0
+    assert !pm_notes.any { n => n.symbol == "ui.Odometer.set" || n.symbol == "ui.Odometer" }
+    // Unpaired `A.foo -> other.foo` while `A` stays `A` is kept.
+    assert pm_notes.any { n => n.symbol == "ui.Stay.foo" && n.message.contains("other.foo") }
+    // Non-contradiction: `ui.Sel.empty -> doc.Sel.is_empty` emits the member note only, never `doc.Sel.empty`.
+    assert pm_notes.any { n => n.symbol == "ui.Sel.empty" && n.message.contains("doc.Sel.is_empty") }
+    assert !pm_notes.any { n => n.symbol == "ui.Sel" && n.message.contains("empty") }
+    // Method `.Note` suppresses the duplicate owner companion note on the same site.
+    assert pm_notes.any { n => n.symbol == "ui.Sel.gone" && n.message.contains("removed; use Option") }
+    assert !pm_notes.any { n => n.symbol == "ui.Sel" && n.message.contains("gone") }
+
+    // Paired `.Merge` via `FallbackNames` overlay also binds `dc.owner` and suppresses `.set()`.
+    let fb_live = test_names(["motion.Odometer", "motion.Odometer.set"])
+    let fb_bind: Map<str, blood.Hash> = Map.new()
+    let h_owner = blood.Hash { a: 501, b: 2, c: 0, d: 0 }
+    let h_set = blood.Hash { a: 502, b: 2, c: 0, d: 0 }
+    fb_bind.insert("ui.Odometer", h_owner)
+    fb_bind.insert("ui.Odometer.set", h_set)
+    let fb = blood.resolve.FallbackNames.new(move fb_bind)
+    let fb_mig = Migration.parse("""
+        Migration {
+            rules: [
+                .Rename { from: "ui.Odometer", to: "motion.Odometer" }
+                .Rename { from: "ui.Odometer.set", to: "motion.Odometer.set" }
+            ]
+        }
+    """)?
+    let fb_plan = Migration.Plan.new(fb_mig) { full =>
+        match fb_live.bindings.get_cloned(full) {
+            .Some(target) => .Some(Migration.Symbol { target, origin: .Blood, scope: .External })
+            .None => match fb.get(full) {
+                .Some(target) => .Some(Migration.Symbol { target, origin: .Blood, scope: .External })
+                .None => .None
+            }
+        }
+    }?
+    let fb_sess = Migration.Session { fallback: .Some(Box.new(move fb)) }
+    let fb_fp = fb_plan.scan_file(
+        "namespace app\npub fn g(x: u64) { let _ = x.set(2u64) }\n",
+        test_unit("src/g.blood"), mut fb_sess,
+    ) { surf => project_names(fb_live, surf) }?
+    assert fb_fp.blocked.len() == 0 && fb_fp.notes.len() == 0
+
+    // Paired local `.Merge` suppresses `.len()`, while mixed local `.Move` + `.Merge` still blocks.
+    let lm_names = test_names(["app.A", "app.A.len", "app.B", "app.B.len"])
+    let lm_src = "namespace app\npub fn use_a(a: A) -> u64 { a.len() }\n"
+    let (_, lm_notes, lm_blk) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"app.A\", to: \"app.B\" }, .Rename { from: \"app.A.len\", to: \"app.B.len\" }] }",
+        lm_src, lm_names, origins,
+    )?
+    assert lm_blk.len() == 0 && lm_notes.len() == 0
+    let mix1_names = test_names(["app.A", "app.A.len", "app.B"])
+    let (_, _, mix1_blk) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"app.A\", to: \"app.B\" }, .Rename { from: \"app.A.len\", to: \"app.B.len\" }] }",
+        lm_src, mix1_names, origins,
+    )?
+    assert mix1_blk.any { b => b.symbol == "app.A.len" }
+    let mix2_names = test_names(["app.A", "app.A.len", "app.B.len"])
+    let (_, _, mix2_blk) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"app.A\", to: \"app.B\" }, .Rename { from: \"app.A.len\", to: \"app.B.len\" }] }",
+        lm_src, mix2_names, origins,
+    )?
+    assert mix2_blk.any { b => b.symbol == "app.A" }
+    // Local `.Move` owner with a `.Note` on its companion still blocks.
+    let ln_names = test_names(["app.A", "app.A.len"])
+    let (_, _, ln_blk) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"app.A\", to: \"app.B\" }, .Note { symbol: \"app.A.len\", message: \"check\" }] }",
+        lm_src, ln_names, origins,
+    )?
+    assert ln_blk.any { b => b.symbol == "app.A" }
+
+    // `retain_open_dot_notes` removes only untyped open-dot notes, keeping direct reference notes.
+    let ret_plan = make_plan_fixture(
+        "Migration { rules: [.Note { symbol: \"ui.Sel.gone\", message: \"receiver dot call check\" }] }",
+        pm_names, origins, pm_ext,
+    )?
+    let ret_sess = Migration.Session {}
+    let ret_fp = ret_plan.scan_file(
+        "namespace app\npub fn h(x: ui.Sel) { let _ = ui.Sel.gone(x); let _ = x.gone() }\n",
+        test_unit("src/h.blood"), mut ret_sess,
+    ) { surf => project_names(pm_names, surf) }?
+    assert ret_fp.notes.len() == 2
+    ret_fp.retain_open_dot_notes { _ => false }
+    assert ret_fp.notes.len() == 1 && ret_fp.notes[0].message == "receiver dot call check"
+}
