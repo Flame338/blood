@@ -1,4 +1,4 @@
-/// Pure hygiene-check predicates (junk, expiry tags, debt diffs, Python, version consts).
+/// Pure hygiene-check predicates (junk, expiry tags, debt diffs, Python).
 namespace bdev;
 
 priv fn kz_collect_bad(
@@ -339,60 +339,4 @@ pub fn kaizen_python(files: [str]) -> Vec<str> {
         }
     }
     out
-}
-
-/// Parses an optional `priv const <name>: str = "<plain>"` line (allowing a trailing `//`
-/// comment), rejecting non-`priv`, malformed, escaped, interpolated, or duplicate declarations.
-priv fn kz_parse_priv_str_const(text: str, name: str) -> Result<Option<str>, str> {
-    let found: Option<str> = .None
-    for raw in std.text.lines(text) {
-        let tokens: Vec<str> = std.text.split_whitespace(raw)
-        if tokens.len() < 2u64 { continue }
-        let (is_priv, name_idx): (bool, u64) = if (tokens[0u64] == "priv" || tokens[0u64] == "pub")
-            && tokens[1u64] == "const"
-            && tokens.len() >= 3u64
-        {
-            (tokens[0u64] == "priv", 2u64)
-        } else if tokens[0u64] == "const" {
-            (false, 1u64)
-        } else {
-            continue
-        }
-        let raw_name: str = tokens[name_idx]
-        let colon_idx: Option<u64> = std.bytes.find_byte_opt(raw_name, ':')
-        let ident: str = match colon_idx {
-            .Some(idx) => raw_name[0u64..idx].clone(),
-            .None => raw_name.clone(),
-        }
-        if ident != name { continue }
-        if !is_priv {
-            return .Err("${name} must be declared as priv const")
-        }
-        let exact_name_colon: bool = match colon_idx {
-            .Some(idx) => idx + 1u64 == raw_name.len(),
-            .None => false,
-        }
-        if !exact_name_colon || tokens.len() < 6u64 || tokens[3u64] != "str" || tokens[4u64] != "=" {
-            return .Err("malformed ${name} declaration")
-        }
-        if tokens.len() > 6u64 && !tokens[6u64].starts_with("//") {
-            return .Err("unexpected trailing token in ${name}")
-        }
-        let lit: str = tokens[5u64]
-        if lit.len() < 2u64 || lit.byte(0u64) != '"' || lit.byte(lit.len() - 1u64) != '"' {
-            return .Err("${name} must be a plain quoted string literal")
-        }
-        let inner: str = lit[1u64..lit.len() - 1u64].clone()
-        let bytes: [u8] = inner
-        for b in bytes {
-            if b == '"' || b == '\\' || b == '$' {
-                return .Err("${name} must be a plain unescaped string literal")
-            }
-        }
-        if found is .Some(_) {
-            return .Err("duplicate ${name} declaration")
-        }
-        found = .Some(move inner)
-    }
-    .Ok(move found)
 }

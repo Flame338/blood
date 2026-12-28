@@ -235,7 +235,10 @@ pub struct Resource {
 }
 
 /// Blood release version reported as `telemetry.sdk.version` by `Resource.standard`.
-/// Kept in sync with `compiler/ir/version.blood` by `blood-dev kaizen` check 19.
+/// Kept in sync with `blood.BLOOD_VERSION` (`compiler/ir/version.blood`) by
+/// `compiler/ir/version_tests.blood`; if a dev-channel cut stamps `BLOOD_VERSION_PRERELEASE`,
+/// stamp this constant too. Remove this copy and its drift test once packages can read a
+/// compile-time package or toolchain version directly (upstream gap: #7678).
 priv const SDK_VERSION: str = "0.0.26"
 
 /// Empty `Resource` with no attributes (same as `Resource {}`; see `Resource.standard` for SDK defaults).
@@ -289,7 +292,8 @@ pub fn Resource.new(move attributes: Vec<Attribute>, schema_url: str = "") -> Re
 /// `schema_url` follows the OpenTelemetry Resource merge rules without trapping: an empty URL
 /// yields to the other side, equal URLs are kept, and two distinct non-empty URLs clear
 /// `schema_url` to `""`. `dropped_attributes_count` sums both inputs (plus any attributes
-/// dropped beyond `std.u32.MAX`) with `saturating_add`.
+/// dropped beyond `std.u32.MAX`) with `saturating_add`. Like `Resource.new`, `merge` does not
+/// re-apply `resource_from_env`'s 128-attribute cap.
 pub fn Resource.merge(move base: Resource, move updating: Resource) -> Resource {
     let Resource {
         attributes: base_attrs,
@@ -309,10 +313,7 @@ pub fn Resource.merge(move base: Resource, move updating: Resource) -> Resource 
         ""
     }
     let combined: Vec<Attribute> = move base_attrs
-    combined.reserve(upd_attrs.len())
-    for attr in move upd_attrs {
-        combined.push(move attr)
-    }
+    combined.append_move(move upd_attrs)
     let (kept, extra_dropped) = collect_bounded_attributes(move combined, std.u32.MAX, 0u32)
     Resource {
         attributes: move kept,

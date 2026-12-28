@@ -287,11 +287,27 @@ test "encode_logs golden decode preserves oneof zero values, targeting, ids, and
     let rl: [u8] = proto.Field.payload(want_field(data, 1u32)?, data)
     let res: [u8] = proto.Field.payload(want_field(rl, 1u32)?, rl)
     let res_attrs = fields_of(res, 1u32)?
-    assert res_attrs.len() == 1u64
+    let std_res = otel.Resource.standard()
+    assert res_attrs.len() == 4u64 && std_res.attributes.len() == 4u64
     let res_kv: [u8] = proto.Field.payload(res_attrs[0u64], res)
     assert str_at(res_kv, 1u32)? == "service.name"
     let res_val: [u8] = proto.Field.payload(want_field(res_kv, 2u32)?, res_kv)
     assert opt_field(res_val, 1u32)? is .Some && str_at(res_val, 1u32)? == "svc"
+    for i in 1u64..4u64 {
+        let kv: [u8] = proto.Field.payload(res_attrs[i], res)
+        let val: [u8] = proto.Field.payload(want_field(kv, 2u32)?, kv)
+        assert str_at(kv, 1u32)? == std_res.attributes[i].key
+        assert std_res.attributes[i].value == .Str(str_at(val, 1u32)?)
+    }
+    let fb_bytes = encode_logs("", records.view_of())
+    let fb_data: [u8] = fb_bytes.view_of()
+    let fb_rl: [u8] = proto.Field.payload(want_field(fb_data, 1u32)?, fb_data)
+    let fb_res: [u8] = proto.Field.payload(want_field(fb_rl, 1u32)?, fb_rl)
+    let fb_attrs = fields_of(fb_res, 1u32)?
+    assert fb_attrs.len() == 4u64
+    let fb_kv: [u8] = proto.Field.payload(fb_attrs[0u64], fb_res)
+    let fb_val: [u8] = proto.Field.payload(want_field(fb_kv, 2u32)?, fb_kv)
+    assert str_at(fb_kv, 1u32)? == "service.name" && str_at(fb_val, 1u32)? == "unknown_service"
 
     let scopes = fields_of(rl, 2u32)?
     assert scopes.len() == 2u64
@@ -368,6 +384,10 @@ test "encode_traces golden decode preserves span timing, parent, status, flags, 
     let span_recs: Vec<log.OwnedRecord> = [move span]
     let bytes = encode_traces("svc", span_recs.view_of())
     let data: [u8] = bytes.view_of()
+    let want_res = otel.Resource.standard().merge(otel.Resource.with_service_name("svc"))
+    assert otel.decode_export_trace_request(data)?.resource_spans[0u64].resource == want_res
+    let fb_trace = encode_traces("", span_recs.view_of())
+    assert otel.decode_export_trace_request(fb_trace.view_of())?.resource_spans[0u64].resource == otel.Resource.standard()
     let rs: [u8] = proto.Field.payload(want_field(data, 1u32)?, data)
     let scopes = fields_of(rs, 2u32)?
     assert scopes.len() == 1u64

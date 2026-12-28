@@ -135,7 +135,8 @@ pub fn parse_timeout_env(raw: str) -> std.time.Duration fails { Error } {
 ///
 /// `OTEL_SERVICE_NAME` is OWS-trimmed (ASCII space and tab); empty or OWS-only values are
 /// treated as unset. Precedence for `service.name` is `OTEL_SERVICE_NAME`, then `service.name`
-/// in `OTEL_RESOURCE_ATTRIBUTES`, then `"unknown_service"`. The four `Resource.standard()`
+/// in `OTEL_RESOURCE_ATTRIBUTES` (even if empty, matching `Resource.merge`), then
+/// `"unknown_service"`. The four `Resource.standard()`
 /// keys reserve slots inside the 128-attribute cap so they always survive; environment overrides
 /// of those four keys replace them in place (even past 124 other keys), while additional distinct
 /// keys beyond 128 increment `dropped_attributes_count`.
