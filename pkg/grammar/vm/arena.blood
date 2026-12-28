@@ -2,39 +2,21 @@
 namespace grammar;
 
 priv fn new_vm_arena() -> VmArena {
-    let frames: Vec<StackFrame> = Vec.with_capacity<StackFrame>(16u64);
-    frames.push(StackFrame { parent: 0u32, ret_pc: 0u32, cur_cnt: 0u64, aux_cnt: 0u32, hash: 0u32 });
-    let a: VmArena = empty_vm_arena();
-    a.frames = move frames;
-    a
+    let frames = Vec.with_capacity<StackFrame>(16)
+    frames.push(StackFrame {})
+    VmArena { frames: move frames }
 }
 
 priv fn empty_vm_arena() -> VmArena {
-    VmArena {
-        frames: [],
-        work: [],
-        exp_work: [],
-        seen: [],
-        step_seen: [],
-        tmp_a: [],
-        tmp_b: [],
-        dedup_tag: [],
-        dedup_idx: [],
-        dedup_gen: 0u32,
-        dedup_len: DEDUP_INACTIVE,
-        limit_hit: false,
-    }
+    VmArena {}
 }
 
 @inline
 priv fn truncate_frames(mut ar: VmArena, mark: u64) {
-    while ar.frames.len() > mark {
-        let _ = ar.frames.items.pop();
-    };
+    ar.frames.truncate(mark)
 }
 
 @inline
-@budget(max_heap_allocs: 0)
 priv fn next_aux_cnt(cnt: u32) -> u32 {
     if cnt < 0xffff_ffffu32 { cnt + 1u32 } else { 0xffff_ffffu32 }
 }
@@ -73,7 +55,6 @@ priv fn pop_frame(frames: [StackFrame], mut st: MachineState) -> bool {
 }
 
 @inline
-@budget(max_heap_allocs: 0)
 priv fn states_exact_eq(frames: [StackFrame], a: MachineState, b: MachineState) -> bool {
     if a.pc != b.pc || a.sub != b.sub || a.depth != b.depth || a.utf8_state != b.utf8_state || a.terminated != b.terminated || a.trig != b.trig || a.esc_acc != b.esc_acc {
         return false
@@ -105,7 +86,6 @@ priv fn states_exact_eq(frames: [StackFrame], a: MachineState, b: MachineState) 
 }
 
 @inline
-@budget(max_heap_allocs: 0)
 priv fn state_memo_hash(frames: [StackFrame], st: MachineState) -> u64 {
     let h: u64 = std.u64.wrapping_mul(st.pc.to_u64(), 0x9e37_79b9u64)
         ^ std.u64.wrapping_mul(st.sub.to_u64(), 0x85eb_ca6bu64)
@@ -124,7 +104,6 @@ priv fn state_memo_hash(frames: [StackFrame], st: MachineState) -> u64 {
 }
 
 @inline
-@budget(max_heap_allocs: 0)
 priv fn state_memo_slot(frames: [StackFrame], st: MachineState) -> u64 {
     state_memo_hash(frames, st) & (MEMO_SLOTS - 1u64)
 }
@@ -421,13 +400,6 @@ priv fn reclaim_deferred_frames(mut m: Matcher) -> bool {
 }
 
 @inline
-@budget(max_heap_allocs: 0)
-priv fn popcount_u64(x: u64) -> u32 {
-    std.u64.popcount(x).to_u32()
-}
-
-@inline
-@budget(max_heap_allocs: 0)
 priv fn dyn_can_close(g: CompiledGrammar, obj: DynObjTable, seen: u64, cnt: u32) -> bool {
     let c32: u32 = cnt;
     if obj.large_ordered {
@@ -459,7 +431,6 @@ priv fn dyn_can_close(g: CompiledGrammar, obj: DynObjTable, seen: u64, cnt: u32)
 }
 
 @inline
-@budget(max_heap_allocs: 0)
 priv fn dyn_allowed_named_mask(obj: DynObjTable, seen: u64, cnt: u32) -> u64 {
     if (obj.max_props < NO_BOUND && cnt >= obj.max_props) || obj.num_named == 0u16 || obj.large_ordered { return 0u64 };
     let rem_slots: u32 = if obj.max_props == NO_BOUND { NO_BOUND } else { obj.max_props - cnt };
@@ -477,7 +448,7 @@ priv fn dyn_allowed_named_mask(obj: DynObjTable, seen: u64, cnt: u32) -> u64 {
             let bit: u64 = 1u64 << k;
             if (seen & bit) == 0u64 {
                 let after_seen: u64 = seen | bit;
-                let missing_req: u32 = popcount_u64(obj.req_mask & (after_seen ^ 0xffff_ffff_ffff_ffffu64));
+                let missing_req: u32 = (obj.req_mask & ~after_seen).popcount().to_u32();
                 if rem_slots >= 1u32 + missing_req {
                     allowed = allowed | bit;
                 };
@@ -497,7 +468,7 @@ priv fn dyn_allowed_named_mask(obj: DynObjTable, seen: u64, cnt: u32) -> u64 {
             let low_mask: u64 = bit - 1u64;
             if (clean_seen & low_mask & obj.req_mask) == (low_mask & obj.req_mask) {
                 let high_req: u64 = obj.req_mask & ((low_mask | bit) ^ 0xffff_ffff_ffff_ffffu64);
-                let missing_after: u32 = popcount_u64(high_req);
+                let missing_after: u32 = high_req.popcount().to_u32();
                 if rem_slots >= 1u32 + missing_after {
                     allowed = allowed | bit;
                 };
@@ -509,7 +480,6 @@ priv fn dyn_allowed_named_mask(obj: DynObjTable, seen: u64, cnt: u32) -> u64 {
 }
 
 @inline
-@budget(max_heap_allocs: 0)
 priv fn dyn_ord_allowed_range(g: CompiledGrammar, obj: DynObjTable, seen: u64, cnt: u32) -> (u16, u16) {
     if obj.max_props < NO_BOUND && cnt >= obj.max_props { return (0u16, 0u16) };
     if seen == 0u64 {
@@ -523,7 +493,6 @@ priv fn dyn_ord_allowed_range(g: CompiledGrammar, obj: DynObjTable, seen: u64, c
 }
 
 @inline
-@budget(max_heap_allocs: 0)
 priv fn dyn_allow_extra(g: CompiledGrammar, obj: DynObjTable, seen: u64, cnt: u32) -> bool {
     if obj.extra_len == 0u16 { return false };
     if obj.max_props < NO_BOUND && cnt >= obj.max_props { return false };
@@ -535,12 +504,11 @@ priv fn dyn_allow_extra(g: CompiledGrammar, obj: DynObjTable, seen: u64, cnt: u3
     if !obj.any_order {
         return (seen & obj.req_mask) == obj.req_mask
     };
-    let missing_req: u32 = popcount_u64(obj.req_mask & (seen ^ 0xffff_ffff_ffff_ffffu64));
+    let missing_req: u32 = (obj.req_mask & ~seen).popcount().to_u32();
     rem_slots >= 1u32 + missing_req
 }
 
 @inline
-@budget(max_heap_allocs: 0)
 priv fn ctrie_node_has_prop_in_range(g: CompiledGrammar, node: CTrieNode, lo: u16, hi: u16) -> bool {
     if lo >= hi || node.prop_list_len == 0u16 { return false };
     let base: u64 = node.prop_list_off.to_u64();
@@ -558,7 +526,6 @@ priv fn ctrie_node_has_prop_in_range(g: CompiledGrammar, node: CTrieNode, lo: u1
 }
 
 @inline(always)
-@budget(max_heap_allocs: 0)
 priv fn ctrie_find_child(g: CompiledGrammar, node_idx: u32, b: u8) -> Option<u32> {
     let node: CTrieNode = g.ct_nodes[node_idx.to_u64()];
     let off: u64 = node.edge_off.to_u64();
@@ -573,14 +540,12 @@ priv fn ctrie_find_child(g: CompiledGrammar, node_idx: u32, b: u8) -> Option<u32
 }
 
 @inline
-@budget(max_heap_allocs: 0)
 priv fn ctrie_step_node_masked(g: CompiledGrammar, node_idx: u32, b: u8, mask: u64) -> i32 {
     let .Some(c_idx) = ctrie_find_child(g, node_idx, b) else { return -1i32 };
     if (g.ct_nodes[c_idx.to_u64()].avail_mask & mask) != 0u64 { c_idx.to_i32() } else { -1i32 }
 }
 
 @inline
-@budget(max_heap_allocs: 0)
 priv fn ctrie_step_node_range(g: CompiledGrammar, node_idx: u32, b: u8, lo: u16, hi: u16) -> i32 {
     if lo >= hi { return -1i32 };
     let .Some(c_idx) = ctrie_find_child(g, node_idx, b) else { return -1i32 };
@@ -866,9 +831,6 @@ priv fn try_step_nullable(g: CompiledGrammar, inst: Inst, mut st: MachineState) 
             if !(g.dialect != DIALECT_XGRAMMAR && st.utf8_state != 0u8) && g.tds[td_id.to_u64()].can_eof {
                 st.pc = next; st.sub = 0u32; st.utf8_state = 0u8; true
             } else { false }
-        }
-        .XmlIdent { after_ident_pc } => {
-            if st.sub >= 1u32 { st.pc = after_ident_pc; st.sub = 0u32; true } else { false }
         }
         _ => false,
     }

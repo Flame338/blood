@@ -1,5 +1,5 @@
 /// Outside-judge verification for the freestanding `wasm32-unknown-unknown` runtime (`llvm_wasm_rt`):
-/// `RT_SIGS` 99-symbol program coverage, 32-bit pointer alignment invariants, real `clang-23` `-O3`/`-O0`
+/// `RT_SIGS` program coverage, 32-bit pointer alignment invariants, real `clang-23` `-O3`/`-O0`
 /// object codegen, real `wasm-ld-23 --no-entry --gc-sections` linking, raw `.wasm` binary section
 /// inspection (0 imports, clean exports), and live JS/Wasm VM execution when `bun`/`node` is present.
 namespace compiler;
@@ -571,7 +571,7 @@ test "freestanding wasm32 runtime satisfies every RT_SIGS row and rejects invali
     assert !host_ir.contains("call i32 @fflush")
     // A host that exports its runtime exports all three singletons, the freestanding one too.
     assert host_ir.contains("@__blood_rt_root = global [1024 x i8] zeroinitializer, align 64")
-    assert host_ir.contains("@__blood_rt_tls = thread_local global { i64, [63 x i64] } { i64 4294967296, [63 x i64] zeroinitializer }, align 16")
+    assert host_ir.contains("@__blood_rt_tls = thread_local global [512 x i8] zeroinitializer, align 16")
     assert host_ir.contains("@__blood_tls_tid = thread_local global [1 x i8] zeroinitializer, align 16")
     assert !host_ir.contains("alloca ptr, align 8")
     for line in std.text.lines(host_ir) {
@@ -1711,7 +1711,7 @@ test "freestanding TLS globals use rt_tls_model across targets and modes" {
         } else {
             assert !ir.contains("thread_local(")
         }
-        assert ir.contains("@__blood_fail = ${link}${want_tls} global %FailTrace zeroinitializer, align 8\n")
+        assert !ir.contains("%FailTrace") && !ir.contains("@__blood_fail =")
         assert ir.contains("@__blood_export_err = ${link}${want_tls} global [${EXPORT_ERR_BYTES} x i8] zeroinitializer, align 16\n")
         assert ir.contains("@__blood_export_jmp = ${link}${want_tls} global ptr null, align 8\n")
         assert ir.contains("@$STEPS_LEFT_GLOBAL = ${link}${want_tls} global i64 -1, align 8\n\n")

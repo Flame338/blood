@@ -2,7 +2,7 @@
 /// and conduct fault types used by both the K2 query stages (`stage_inst`, `stage_body`,
 /// `stage_unit`, `close`, `session`, `entry_needs_k2`, `body_shared`, `expand_shared`) and the
 /// V1 conductor (`inst_close`, `fact`, `front`, `types`, `body`, `close`).
-namespace blood.query;
+namespace blood.query
 
 /// The subject a definition's own (uninstantiated) `Key.Inst` memo is keyed by.
 pub fn inst_bound(l: blood.ingest.Lineage) -> blood.DefSubject { blood.DefSubject.Definition { hi: l.hi, lo: l.lo } }
@@ -161,7 +161,7 @@ priv fn inst_paths_settled(sigs: blood.Sigs, row: u64, paths: Vec<blood.SlotPath
 /// Whether `inst_row_tier(sigs, row)` follows every path it walks to a row `sigs` holds. Then a
 /// wider table that keeps these rows at the same indices (`SigsView.complete` only appends) gives
 /// the same tier: an unfollowable path reads as host-effectful only for want of a row.
-fn inst_row_tier_settled(sigs: blood.Sigs, row: u64) -> bool {
+priv fn inst_row_tier_settled(sigs: blood.Sigs, row: u64) -> bool {
     if row >= sigs.sig_count() || row >= sigs.defs.len() { return false }
     let sig = sigs.sig_view(row)
     if !inst_sig_tier(sig).cacheable() { return true }
@@ -190,10 +190,10 @@ priv fn inst_paths_tier(sigs: blood.Sigs, row: u64, paths: Vec<blood.SlotPath>) 
     tier
 }
 
-/// The tier one runtime-table row proves from its `RtNeed`: the clock, the wall clock and the
-/// argument vector read the process, and every other row is a deterministic allocator, buffer,
-/// string, arena, trap or captured-write helper. A name the table does not hold is host-effectful,
-/// so a helper this build cannot name only ever loses a cache hit.
+/// The tier one runtime-table row proves from its `RtNeed`: the clock, the wall clock, the
+/// argument vector, and task-box lifecycle helpers are host-effectful, and every other row is a
+/// deterministic allocator, buffer, string, arena, trap or captured-write helper. A name the table
+/// does not hold is host-effectful, so a helper this build cannot name only ever loses a cache hit.
 pub fn runtime_tier(name: str) -> TestTier {
     inst_rt_need_tier(blood.link.rt_need_of(name) ?? return TestTier.HostEffectful)
 }
