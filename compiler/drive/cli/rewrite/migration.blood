@@ -490,26 +490,6 @@ priv struct NoteLineKey {
     priv message: str
 }
 
-/// Deduplicate identical `(line, symbol, message)` notes within one file in a single forward
-/// `byte_to_line_cols` pass, keeping the first (earliest-column) occurrence for human-text output.
-priv fn dedup_file_notes_by_line(
-    text: str,
-    move notes: Vec<blood.rewrite.Migration.Note>,
-) -> Vec<blood.rewrite.Migration.Note> {
-    if notes.len() <= 1 { return notes }
-    let offsets: Vec<u64> = [n.at ?? 0 for n in notes]
-    let lcs = blood.drive_core.byte_to_line_cols(text, offsets.view_of())
-    let seen: std.BTreeSet<NoteLineKey> = std.BTreeSet.new()
-    let out: Vec<blood.rewrite.Migration.Note> = Vec.with_capacity(notes.len())
-    let i: u64 = 0
-    for n in move notes {
-        let key = NoteLineKey { line: lcs[i].line, symbol: n.symbol.clone(), message: n.message.clone() }
-        i += 1
-        if seen.insert(move key) { out.push(move n) }
-    }
-    out
-}
-
 /// Convert one file's notes to `RewriteNoteJson` in a single `byte_to_line_cols` pass, collapsing
 /// same-line `(line, symbol, message)` duplicates only for non-JSON formats so `--json` keeps every
 /// distinct column.
@@ -552,17 +532,19 @@ priv enum OpenDotOwner {
     Absent
 }
 
-/// On-demand per-package reachability filter for untyped receiver-dot-call notes, sharing
-/// [[blood.query.pkg_direct_deps]] and [[blood.query.PkgReach]] with the checker. Fails open when a
-/// file has no enclosing `PkgMeta` or unknown package metadata so standalone files keep real notes.
+/// On-demand per-package reachability filter for untyped receiver-dot-call notes. Builds the
+/// reverse ordinary-dependency graph lazily via [[blood.query.pkg_direct_deps]] and computes
+/// reverse reachability once per queried target owner (`O(V + E)` per owner, avoiding per-caller
+/// closure retention and `PkgMeta` cloning). Fails open when a file has no enclosing `PkgMeta` or
+/// unknown package metadata so standalone files keep real notes.
 priv struct OpenDotGate {
     priv pkg_by_id: Map<blood.PackageId, u64>
     priv pkg_by_name: Map<str, u64>
     priv names: Vec<str>
     priv symbol_owners: Map<str, OpenDotOwner>
     priv self_rule: OpenDotSelfRule
-    priv reach_prod: Map<u64, blood.query.PkgReach> = Map.new()
-    priv reach_test: Map<u64, blood.query.PkgReach> = Map.new()
+    priv rev_deps: Option<Vec<Vec<u64>>> = .None
+    priv rev_reach: Map<u64, Set<u64>> = Map.new()
 }
 
 priv fn resolve_live_dot_owner(
@@ -653,24 +635,45 @@ priv fn open_dot_gate_reaches(
     mut gate: OpenDotGate, pkgs: [blood.PkgMeta], caller_idx: u64,
     scope: blood.query.FormBatch, target_idx: u64,
 ) -> bool {
-    let target = gate.names[target_idx].clone()
-    if target == "" { return true }
-    let existing = if scope is .Test { gate.reach_test.remove(caller_idx) } else { gate.reach_prod.remove(caller_idx) }
-    let r = match move existing {
-        .Some(prev) => prev
-        .None => {
-            let direct = blood.query.pkg_direct_deps(pkgs[caller_idx], scope)
-            blood.query.PkgReach.new(gate.names[caller_idx], direct.items_view())
+    if gate.names[target_idx] == "" { return true }
+    if gate.rev_deps is .None {
+        let rev: Vec<Vec<u64>> = Vec.with_capacity(pkgs.len())
+        for _ in 0..pkgs.len() { rev.push([]) }
+        for i in 0..pkgs.len() {
+            let direct = blood.query.pkg_direct_deps(pkgs[i], .Ordinary)
+            for d in direct.items_view() {
+                if d == "" || d == "std" { continue }
+                if gate.pkg_by_name.get_cloned(d) is .Some(di) { rev[di].push(i) }
+            }
+        }
+        gate.rev_deps = .Some(move rev)
+    }
+    if !gate.rev_reach.contains(target_idx) {
+        let seen: Set<u64> = Set.new()
+        let _ = seen.insert(target_idx)
+        let queue: Vec<u64> = [target_idx]
+        if gate.rev_deps is .Some(rev) {
+            let qi: u64 = 0
+            while qi < queue.len() {
+                let cur = queue[qi]
+                qi += 1
+                for parent in rev[cur] {
+                    if seen.insert(parent) { queue.push(parent) }
+                }
+            }
+        }
+        gate.rev_reach.insert(target_idx, move seen)
+    }
+    let .Some(reach) = gate.rev_reach.get_view(target_idx) else { return false }
+    if reach.contains(caller_idx) { return true }
+    // First-hop local `test_deps` only (matching `blood.query.pkg_direct_deps`); never transitive.
+    if scope is .Test && !pkgs[caller_idx].is_external {
+        for d in pkgs[caller_idx].test_deps {
+            if d == "" || d == "std" { continue }
+            if gate.pkg_by_name.get_cloned(d) is .Some(di) && reach.contains(di) { return true }
         }
     }
-    let ok = r.reaches(target) { cur =>
-        match gate.pkg_by_name.get_cloned(cur) {
-            .Some(pi) => .Ok(.Some(pkgs[pi].clone()))
-            .None => .Ok(.None)
-        }
-    }
-    if scope is .Test { gate.reach_test.insert(caller_idx, move r) } else { gate.reach_prod.insert(caller_idx, move r) }
-    ok
+    false
 }
 
 priv fn open_dot_gate_allows(
@@ -1287,9 +1290,8 @@ priv fn build_rewrite_plan_with_std(
         let .Upsert { unit } = ops[oi] else { continue }
         if !matches_any_filter(unit.path, filters) { continue }
         let .Some(fp) = drafts.remove(oi) else { continue }
-        let file_notes = if fmt is .Json { move fp.notes } else { dedup_file_notes_by_line(unit.text, move fp.notes) }
-        if fp.edits.len() > 0 || file_notes.len() > 0 {
-            files.insert(unit.path.clone(), PlannedFile { edits: fp.edits, notes: file_notes })
+        if fp.edits.len() > 0 || fp.notes.len() > 0 {
+            files.insert(unit.path.clone(), PlannedFile { edits: fp.edits, notes: fp.notes })
         }
     }
     .Ok(RewritePlan { digests, files, blocked: [], notes: [], retired_remaining })

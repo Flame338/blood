@@ -531,9 +531,7 @@ priv fn rewrite_process_file(
     let edit_count: u64 = 0
     match take_planned_file(mut rewrite_plan, rel, snap.text) {
         .Ok(.Some(planned)) => {
-            for note in planned.notes {
-                sweep.notes.push(to_note_json(rel, snap.text, note))
-            }
+            push_file_notes_json(mut sweep.notes, rel, snap.text, planned.notes.view_of(), fmt)
             if planned.edits.len() > 0 {
                 edit_count += planned.edits.len()
                 match (try blood.rewrite.apply_span_edits(snap.text, move planned.edits)) {

@@ -1700,13 +1700,20 @@ test "rewrite gates open-dot notes by enclosing package deps, dedupes text lines
         assert !rp.files.contains("pure/lib.blood")
         assert !rp.files.contains("std/core.blood")
         assert !rp.files.contains("pkg/ui/lib.blood")
-        // `app/main.blood`: direct `ui.FieldSel.empty`, transitive `http.Pool.close` (via `mid`,
-        // deduped per line in `.Compact`), `tdep.Probe.ping` only inside `test "inline"` (not prod
-        // `run`), and NO `walk.RawWalk.next` (`mid`'s `test_deps` must not leak transitively).
+        // `app/main.blood`: raw `PlannedFile.notes` keeps both same-line `x.close()` sites (5 total
+        // for `.Json`); `push_file_notes_json` collapses them to 4 in `.Compact`. Includes direct
+        // `ui.FieldSel.empty`, transitive `http.Pool.close` (via `mid`), `tdep.Probe.ping` only in
+        // `test "inline"` (not prod `run`), and NO `walk.RawWalk.next` (`mid`'s `test_deps`).
         let .Some(apf) = rp.files.get_cloned("app/main.blood") else { assert false; return }
-        let syms: Vec<str> = [n.symbol.clone() for n in apf.notes]
+        let app_src = b2b_read(ws, "app/main.blood")
+        let app_txt: Vec<RewriteNoteJson> = []
+        push_file_notes_json(mut app_txt, "app/main.blood", app_src, apf.notes.view_of(), .Compact)
+        let syms: Vec<str> = [n.symbol.clone() for n in app_txt]
         syms.sort()
         assert syms == ["http.Pool.close", "http.Pool.close", "tdep.Probe.ping", "ui.FieldSel.empty"]
+        let app_json: Vec<RewriteNoteJson> = []
+        push_file_notes_json(mut app_json, "app/main.blood", app_src, apf.notes.view_of(), .Json)
+        assert app_json.len() == 5
         // `.Test`-batch file `app/main_tests.blood` also sees `app`'s `test_deps`.
         let .Some(atpf) = rp.files.get_cloned("app/main_tests.blood") else { assert false; return }
         assert atpf.notes.len() == 1 && atpf.notes[0].symbol == "tdep.Probe.ping"
@@ -1747,7 +1754,7 @@ test "rewrite gates open-dot notes by enclosing package deps, dedupes text lines
             else if full == "app.Own.old" { .Some(.Some("app/own.blood")) }
             else { .None }
         }
-        assert gate_rel.reach_prod.len() == 0 && gate_rel.reach_test.len() == 0
+        assert gate_rel.rev_deps is .None && gate_rel.rev_reach.len() == 0
         let c_std = open_dot_caller(gate_rel, g_pkgs, "std/core.blood")
         let c_app = open_dot_caller(gate_rel, g_pkgs, "app/main.blood")
         let c_pure = open_dot_caller(gate_rel, g_pkgs, "pure/lib.blood")
@@ -1759,6 +1766,21 @@ test "rewrite gates open-dot notes by enclosing package deps, dedupes text lines
         assert open_dot_gate_allows(mut gate_rel, g_pkgs.view_of(), c_newq, .Ordinary, "oldq.Queue.cap")
         assert !open_dot_gate_allows(mut gate_rel, g_pkgs.view_of(), c_pure, .Ordinary, "oldq.Queue.cap")
         assert open_dot_gate_allows(mut gate_rel, g_pkgs.view_of(), c_solo, .Ordinary, "oldq.Queue.cap")
+        assert gate_rel.rev_reach.len() == 1
+        // Unrelated target queried across a chain (plus a cycle) retains only `{target}` (size 1).
+        let ch_pkgs: Vec<blood.PkgMeta> = [
+            blood.PkgMeta { id: blood.PackageId.of_root("c0"), trust: .User, allow_ffi: false, root: "c0", entry: "", name: "c0", deps: ["c1"] },
+            blood.PkgMeta { id: blood.PackageId.of_root("c1"), trust: .User, allow_ffi: false, root: "c1", entry: "", name: "c1", deps: ["c2"] },
+            blood.PkgMeta { id: blood.PackageId.of_root("c2"), trust: .User, allow_ffi: false, root: "c2", entry: "", name: "c2", deps: ["c1"] },
+            blood.PkgMeta { id: blood.PackageId.of_root("iso"), trust: .User, allow_ffi: false, root: "iso", entry: "", name: "iso" },
+        ]
+        let ch_mig = blood.rewrite.Migration.parse("Migration { rules: [.Note { symbol: \"iso.Pool.close\", message: \"gone\" }] }\n")?
+        let ch_gate = build_open_dot_gate(ch_pkgs, Map.new(), Map.new(), .Workspace, RetiredExternals {}, ch_mig, .SkipAll) { _ => .Some(.Some("iso/lib.blood")) }
+        for ci in 0u64..3u64 {
+            assert !open_dot_gate_allows(mut ch_gate, ch_pkgs.view_of(), .Some(ci), .Ordinary, "iso.Pool.close")
+        }
+        assert ch_gate.rev_reach.len() == 1 && ch_gate.rev_reach.get_view(3u64) is .Some(s) && s.len() == 1
+        assert open_dot_gate_reaches(mut ch_gate, ch_pkgs.view_of(), 0u64, .Ordinary, 2u64)
         // `std` and declaring package skipped under `.SkipAll`, kept under `.KeepWorkspace`.
         assert !open_dot_gate_allows(mut gate_rel, g_pkgs.view_of(), c_std, .Ordinary, "std.Bits.empty")
         assert open_dot_gate_allows(mut gate_rel, g_pkgs.view_of(), c_pure, .Ordinary, "std.Bits.empty")

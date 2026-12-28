@@ -638,7 +638,7 @@ priv struct QtClosure {
     priv static_derived: Set<blood_core.DefId> = Set.new()
     priv derived_buckets: Set<CandidateBucket> = Set.new()
     priv derived_owner_buckets: Set<CandidateBucket> = Set.new()
-    priv reach: PkgReach = PkgReach {}
+    priv reach: QtPkgReach = QtPkgReach {}
     /// Append-only receiver heads; `head_keys` lazily caches `FrontReads.head_key` by index.
     heads: Set<ImplHead> = Set.new()
     priv head_keys: Vec<blood_core.ContentDigest> = []
@@ -1146,54 +1146,12 @@ priv fn qt_method_node(v: SigsView, row: u64) -> QtMethodNode {
     qt_sig_method_node(v.env.sig_view(row))
 }
 
-/// Incremental BFS state for transitive ordinary-`deps` reachability from one caller scope.
-pub struct PkgReach {
+/// Incremental BFS state for transitive ordinary-`deps` reachability inside one `Check` closure.
+priv struct QtPkgReach {
     priv seeded: bool = false
     priv seen: Set<str> = Set.new()
     priv queue: Vec<str> = []
     priv cursor: u64 = 0
-}
-
-/// Create a reachability frontier seeded with `own`, `"std"`, and `direct` (the caller's allowed
-/// direct dependencies).
-pub fn PkgReach.new(own: str, direct: [str]) -> PkgReach {
-    let r = PkgReach { seeded: true }
-    let _ = r.seen.insert(own.clone())
-    let _ = r.seen.insert("std")
-    for d in direct {
-        if d != "" && r.seen.insert(d.clone()) { r.queue.push(d.clone()) }
-    }
-    r
-}
-
-/// Whether `target` is reachable in `r`, advancing `r` on demand along ordinary `PkgMeta.deps`
-/// edges (never traversing another package's `test_deps`). `lookup` returns `.Ok(meta)` when ready
-/// or `.Err(())` when blocked on a pending demand, leaving `cursor` before the first blocked node
-/// while still visiting remaining queued nodes so tracked-read callers can batch demands.
-pub fn PkgReach.reaches(
-    mut r: PkgReach,
-    target: str,
-    lookup: str -> Result<Option<blood.PkgMeta>, ()> fails E,
-) -> bool fails E {
-    if r.seen.contains(target) { return true }
-    let i = r.cursor
-    let blocked = false
-    while i < r.queue.len() {
-        let cur = r.queue[i].clone()
-        i += 1
-        let meta_opt = match lookup(cur)? {
-            .Ok(m) => m
-            .Err(()) => { blocked = true; continue }
-        }
-        if !blocked { r.cursor = i }
-        let .Some(meta) = meta_opt else { continue }
-        for next in meta.deps {
-            if next == "" || next == "std" { continue }
-            if r.seen.insert(next.clone()) { r.queue.push(next.clone()) }
-        }
-        if !blocked && r.seen.contains(target) { return true }
-    }
-    false
 }
 
 /// Whether `target` (already known not to be directly in `w.scope`) is transitively reachable
@@ -1204,22 +1162,37 @@ priv fn qt_pkg_reachable<R: blood_core.Reads + FrontReads>(
 ) -> bool fails { blood_core.ReadFault } {
     if !w.reach.seeded {
         if w.scope is .Pkg { own, allowed } {
-            w.reach = PkgReach.new(own, allowed.items_view())
-        } else {
-            w.reach.seeded = true
-        }
-    }
-    let waiting: Option<blood_core.ReadFault> = .None
-    let found = w.reach.reaches(target) { cur =>
-        match (try FrontReads.pkg_meta(mut ctx, cur)) {
-            .Ok(m) => .Ok(m)
-            .Err(fault) => {
-                record_need(mut ctx, mut waiting, fault)?
-                .Err(())
+            let _ = w.reach.seen.insert(own.clone())
+            let _ = w.reach.seen.insert("std")
+            for d in allowed.items_view() {
+                if d != "" && w.reach.seen.insert(d.clone()) { w.reach.queue.push(d.clone()) }
             }
         }
-    }?
-    if found { return true }
+        w.reach.seeded = true
+    }
+    if w.reach.seen.contains(target) { return true }
+    let i = w.reach.cursor
+    let blocked = false
+    let waiting: Option<blood_core.ReadFault> = .None
+    while i < w.reach.queue.len() {
+        let cur = w.reach.queue[i].clone()
+        i += 1
+        let meta_opt: Option<blood.PkgMeta> = match (try FrontReads.pkg_meta(mut ctx, cur)) {
+            .Ok(m) => m
+            .Err(fault) => {
+                blocked = true
+                record_need(mut ctx, mut waiting, fault)?
+                continue
+            }
+        }
+        if !blocked { w.reach.cursor = i }
+        let .Some(meta) = meta_opt else { continue }
+        for next in meta.deps {
+            if next == "" || next == "std" { continue }
+            if w.reach.seen.insert(next.clone()) { w.reach.queue.push(next.clone()) }
+        }
+        if !blocked && w.reach.seen.contains(target) { return true }
+    }
     if waiting is .Some(fault) { fail fault }
     false
 }
