@@ -312,8 +312,8 @@ priv fn collect_retired_externals(
                                 let claimed = ws_claimed.contains(canon_symbol_key(from))
                                 let src: Option<RetiredBloodSource> = match (is_ext, dest_origin) {
                                     // Keep absent-source overlays for direct references (e.g. after
-                                    // swapping a renamed dep); `OpenDotGate` suppresses their
-                                    // untyped open-dot notes unless `from`'s package is in deps.
+                                    // swapping a renamed dep); `OpenDotGate` gates their untyped
+                                    // open-dot notes on the destination package.
                                     (true, .Blood) if from_origin is .None => .Some(.External)
                                     (true, .Blood) | (true, .Std) => retired_blood_source(from_origin, claimed)
                                     (false, .Workspace) | (false, .Std) => match retired_blood_source(from_origin, claimed) {
@@ -490,57 +490,107 @@ priv struct NoteLineKey {
     priv message: str
 }
 
-/// Deduplicate identical `(line, symbol, message)` notes within one file, keeping the first
-/// (earliest-column) occurrence so repeated calls on a single line emit one note.
+/// Deduplicate identical `(line, symbol, message)` notes within one file in a single forward
+/// `byte_to_line_cols` pass, keeping the first (earliest-column) occurrence for human-text output.
 priv fn dedup_file_notes_by_line(
     text: str,
     move notes: Vec<blood.rewrite.Migration.Note>,
 ) -> Vec<blood.rewrite.Migration.Note> {
     if notes.len() <= 1 { return notes }
+    let offsets: Vec<u64> = [n.at ?? 0 for n in notes]
+    let lcs = blood.drive_core.byte_to_line_cols(text, offsets.view_of())
     let seen: std.BTreeSet<NoteLineKey> = std.BTreeSet.new()
     let out: Vec<blood.rewrite.Migration.Note> = Vec.with_capacity(notes.len())
+    let i: u64 = 0
     for n in move notes {
-        let line = blood.drive_core.byte_to_line_col(text, n.at ?? 0).line
-        let key = NoteLineKey { line, symbol: n.symbol.clone(), message: n.message.clone() }
+        let key = NoteLineKey { line: lcs[i].line, symbol: n.symbol.clone(), message: n.message.clone() }
+        i += 1
         if seen.insert(move key) { out.push(move n) }
     }
     out
 }
 
+/// Convert one file's notes to `RewriteNoteJson` in a single `byte_to_line_cols` pass, collapsing
+/// same-line `(line, symbol, message)` duplicates only for non-JSON formats so `--json` keeps every
+/// distinct column.
+priv fn push_file_notes_json(
+    mut out: Vec<RewriteNoteJson>, path: str, text: str,
+    notes: [blood.rewrite.Migration.Note], fmt: blood.diag.RenderFormat,
+) {
+    if notes.len() == 0 { return }
+    let offsets: Vec<u64> = [n.at ?? 0 for n in notes]
+    let lcs = blood.drive_core.byte_to_line_cols(text, offsets.view_of())
+    let seen: std.BTreeSet<NoteLineKey> = std.BTreeSet.new()
+    for i in 0..notes.len() {
+        let n = notes[i]
+        let lc = lcs[i]
+        if !(fmt is .Json) {
+            let key = NoteLineKey { line: lc.line, symbol: n.symbol.clone(), message: n.message.clone() }
+            if !seen.insert(move key) { continue }
+        }
+        out.push(RewriteNoteJson { path: path.clone(), line: lc.line, col: lc.col, symbol: n.symbol.clone(), message: n.message.clone() })
+    }
+}
+
 @derive(Copy, Eq)
 priv enum OpenDotSelfRule {
-    /// Keep untyped open-dot notes for live `.Workspace` rules inside their declaring package
-    /// (ad-hoc `RULES.blood` migrations).
+    /// Keep untyped open-dot notes for live `.Workspace` and `std` rules inside their declaring
+    /// package (ad-hoc `RULES.blood` migrations).
     KeepWorkspace
-    /// Skip a rule's own declaring package for all untyped open-dot notes (`--to` migrations).
+    /// Skip `std` and a rule's own declaring package for untyped open-dot notes (`--to` runs).
     SkipAll
 }
 
-@derive(Eq)
+@derive(Copy, Eq)
 priv enum OpenDotOwner {
     Std
-    Pkg { id: blood.PackageId, name: str, origin: blood.rewrite.Migration.Origin }
-    /// Overlaid retired symbol whose source package is absent from `pkgs` (for example a
-    /// `from_origin is .None` `.Blood` rename whose destination package is present).
-    Phantom
+    Pkg { idx: u64, origin: blood.rewrite.Migration.Origin }
+    /// Absent-source `.Rename` overlay (e.g. after swapping a removed dependency for its
+    /// replacement): allowed in the destination package itself and packages that reach it.
+    DestPkg { idx: u64 }
+    /// Absent-source overlay with no known destination package.
+    Absent
 }
 
-/// Per-package dependency-closure filter for untyped receiver-dot-call notes.
-/// Fails open when a file has no enclosing `PkgMeta` or unknown package metadata so standalone
-/// files do not silently lose real notes.
+/// On-demand per-package reachability filter for untyped receiver-dot-call notes, sharing
+/// [[blood.query.pkg_direct_deps]] and [[blood.query.PkgReach]] with the checker. Fails open when a
+/// file has no enclosing `PkgMeta` or unknown package metadata so standalone files keep real notes.
 priv struct OpenDotGate {
     priv pkg_by_id: Map<blood.PackageId, u64>
-    priv names: Map<blood.PackageId, str>
-    priv closures: Map<blood.PackageId, Set<str>>
+    priv pkg_by_name: Map<str, u64>
+    priv names: Vec<str>
     priv symbol_owners: Map<str, OpenDotOwner>
     priv self_rule: OpenDotSelfRule
+    priv reach_prod: Map<u64, blood.query.PkgReach> = Map.new()
+    priv reach_test: Map<u64, blood.query.PkgReach> = Map.new()
+}
+
+priv fn resolve_live_dot_owner(
+    pkgs: Vec<blood.PkgMeta>,
+    pkg_by_id: Map<blood.PackageId, u64>,
+    names: [str],
+    origins: Map<blood.PackageId, blood.rewrite.Migration.Origin>,
+    frozen_origin: blood.rewrite.Migration.Origin,
+    owner_path: Option<Option<str>>,
+) -> Option<OpenDotOwner> {
+    match owner_path {
+        .Some(.None) => if frozen_origin is .Std { .Some(.Std) } else { .None }
+        .Some(.Some(path)) if path != "" => {
+            let id = blood.ingest.pkg_id_of_path(pkgs, path)
+            let .Some(pi) = pkg_by_id.get_cloned(id) else { return .None }
+            let orig = origins.get_cloned(id) ?? .Workspace
+            if orig is .Std || pkgs[pi].trust is .Std { .Some(.Std) }
+            else if names[pi] != "" { .Some(.Pkg { idx: pi, origin: orig }) }
+            else { .None }
+        }
+        .Some(.Some(_)) | .None => .None
+    }
 }
 
 priv fn build_open_dot_gate(
     pkgs: Vec<blood.PkgMeta>,
     pkg_names: Map<blood.PackageId, str>,
     origins: Map<blood.PackageId, blood.rewrite.Migration.Origin>,
-    lock: Option<blood.drive_core.PackageLock>,
     frozen_origin: blood.rewrite.Migration.Origin,
     retired: RetiredExternals,
     migration: blood.rewrite.Migration,
@@ -548,42 +598,14 @@ priv fn build_open_dot_gate(
     find_owner_path: str -> Option<Option<str>>,
 ) -> OpenDotGate {
     let pkg_by_id: Map<blood.PackageId, u64> = Map.with_capacity(pkgs.len())
-    let names: Map<blood.PackageId, str> = Map.with_capacity(pkgs.len())
-    let ordinary_edges: Map<str, Vec<str>> = Map.new()
+    let pkg_by_name: Map<str, u64> = Map.with_capacity(pkgs.len())
+    let names: Vec<str> = Vec.with_capacity(pkgs.len())
     for i in 0..pkgs.len() {
         let p = pkgs[i]
         pkg_by_id.insert(p.id, i)
         let pname = pkg_names.get_cloned(p.id) ?? p.name.clone()
-        if pname != "" {
-            for d in p.deps { ordinary_edges.push_entry(pname.clone(), d.clone()) }
-            names.insert(p.id, move pname)
-        }
-    }
-    if lock is .Some(lk) {
-        for ld in lk.deps {
-            if ld.name == "" { continue }
-            for d in ld.deps { ordinary_edges.push_entry(ld.name.clone(), d.clone()) }
-        }
-    }
-    let closures: Map<blood.PackageId, Set<str>> = Map.new()
-    for p in pkgs {
-        if p.is_external || p.trust is .Std { continue }
-        let seen: Set<str> = Set.new()
-        let work: Vec<str> = []
-        for d in p.deps { work.push(d.clone()) }
-        for d in p.test_deps { work.push(d.clone()) }
-        let wi: u64 = 0
-        while wi < work.len() {
-            let cur = work[wi].clone()
-            wi += 1
-            if !seen.insert(cur.clone()) { continue }
-            if ordinary_edges.get_view(cur) is .Some(nexts) {
-                for nd in nexts.view_of() {
-                    if !seen.contains(nd) { work.push(nd.clone()) }
-                }
-            }
-        }
-        closures.insert(p.id, move seen)
+        if pname != "" { pkg_by_name.insert(pname.clone(), i) }
+        names.push(move pname)
     }
     let symbol_owners: Map<str, OpenDotOwner> = Map.new()
     for rule in migration.rules {
@@ -592,71 +614,82 @@ priv fn build_open_dot_gate(
             .Note { symbol, .. } => symbol
             .Replace | .Pass => continue
         }
-        if symbol_owners.contains(sym_name) { continue }
+        if symbol_owners.get_cloned(sym_name) is .Some(prev) && !(prev is .Absent && rule is .Rename) {
+            continue
+        }
         let owner: Option<OpenDotOwner> = match retired.origins.get_cloned(canon_symbol_key(sym_name)) {
             .Some(.Std) => .Some(.Std)
             .Some(ro) => match symbol_pkg_id(pkgs.view_of(), pkg_names, sym_name) {
-                .Some(id) => if origins.get_cloned(id) is .Some(.Std) {
-                    .Some(.Std)
-                } else {
-                    match names.get_cloned(id) {
-                        .Some(name) => .Some(.Pkg { id, name, origin: ro })
-                        .None => .None
-                    }
+                .Some(id) => match pkg_by_id.get_cloned(id) {
+                    .Some(pi) => if origins.get_cloned(id) is .Some(.Std) || pkgs[pi].trust is .Std {
+                        .Some(.Std)
+                    } else if names[pi] != "" {
+                        .Some(.Pkg { idx: pi, origin: ro })
+                    } else { .None }
+                    .None => .None
                 }
-                .None => .Some(.Phantom)
-            }
-            .None => match find_owner_path(sym_name) {
-                .Some(.None) => if frozen_origin is .Std { .Some(.Std) } else { .None }
-                .Some(.Some(path)) if path != "" => {
-                    let id = blood.ingest.pkg_id_of_path(pkgs, path)
-                    match pkg_by_id.get_cloned(id) {
-                        .Some(pi) => {
-                            let orig = origins.get_cloned(id) ?? .Workspace
-                            if orig is .Std || pkgs[pi].trust is .Std {
-                                .Some(.Std)
-                            } else {
-                                match names.get_cloned(id) {
-                                    .Some(name) => .Some(.Pkg { id, name, origin: orig })
-                                    .None => .None
-                                }
-                            }
-                        }
-                        .None => .None
+                .None => match rule {
+                    .Rename { to, .. } => match resolve_live_dot_owner(pkgs, pkg_by_id, names.view_of(), origins, frozen_origin, find_owner_path(to)) {
+                        .Some(.Std) => .Some(.Std)
+                        .Some(.Pkg { idx, .. }) => .Some(.DestPkg { idx })
+                        .Some(.DestPkg | .Absent) | .None => .Some(.Absent)
                     }
+                    .Note | .Replace | .Pass => .Some(.Absent)
                 }
-                .Some(.Some(_)) | .None => .None
             }
+            .None => resolve_live_dot_owner(pkgs, pkg_by_id, names.view_of(), origins, frozen_origin, find_owner_path(sym_name))
         }
-        if owner is .Some(ow) { symbol_owners.insert(sym_name.clone(), move ow) }
+        if owner is .Some(ow) { symbol_owners.insert(sym_name.clone(), ow) }
     }
-    OpenDotGate { pkg_by_id, names, closures, symbol_owners, self_rule }
+    OpenDotGate { pkg_by_id, pkg_by_name, names, symbol_owners, self_rule }
 }
 
-priv fn open_dot_gate_allows(gate: OpenDotGate, pkgs: Vec<blood.PkgMeta>, file_path: str, symbol: str) -> bool {
-    if pkgs.len() == 0 { return true }
-    let pid = blood.ingest.pkg_id_of_path(pkgs, file_path)
-    let .Some(idx) = gate.pkg_by_id.get_cloned(pid) else { return true }
-    if pkgs[idx].trust is .Std { return false }
-    let .Some(fname) = gate.names.get_cloned(pid) else { return true }
-    let .Some(owner) = gate.symbol_owners.get_view(symbol) else { return true }
+priv fn open_dot_caller(gate: OpenDotGate, pkgs: Vec<blood.PkgMeta>, file_path: str) -> Option<u64> {
+    if pkgs.len() == 0 { return .None }
+    gate.pkg_by_id.get_cloned(blood.ingest.pkg_id_of_path(pkgs, file_path))
+}
+
+priv fn open_dot_gate_reaches(
+    mut gate: OpenDotGate, pkgs: [blood.PkgMeta], caller_idx: u64,
+    scope: blood.query.FormBatch, target_idx: u64,
+) -> bool {
+    let target = gate.names[target_idx].clone()
+    if target == "" { return true }
+    let existing = if scope is .Test { gate.reach_test.remove(caller_idx) } else { gate.reach_prod.remove(caller_idx) }
+    let r = match move existing {
+        .Some(prev) => prev
+        .None => {
+            let direct = blood.query.pkg_direct_deps(pkgs[caller_idx], scope)
+            blood.query.PkgReach.new(gate.names[caller_idx], direct.items_view())
+        }
+    }
+    let ok = r.reaches(target) { cur =>
+        match gate.pkg_by_name.get_cloned(cur) {
+            .Some(pi) => .Ok(.Some(pkgs[pi].clone()))
+            .None => .Ok(.None)
+        }
+    }
+    if scope is .Test { gate.reach_test.insert(caller_idx, move r) } else { gate.reach_prod.insert(caller_idx, move r) }
+    ok
+}
+
+priv fn open_dot_gate_allows(
+    mut gate: OpenDotGate, pkgs: [blood.PkgMeta], caller_idx: Option<u64>,
+    scope: blood.query.FormBatch, symbol: str,
+) -> bool {
+    let .Some(ci) = caller_idx else { return true }
+    if pkgs[ci].trust is .Std && gate.self_rule is .SkipAll { return false }
+    let .Some(owner) = gate.symbol_owners.get_cloned(symbol) else { return true }
+    if pkgs[ci].trust is .Std { return owner is .Std }
+    if gate.names[ci] == "" { return true }
     match owner {
         .Std => true
-        .Pkg { id, name, origin } => {
-            if id == pid || name == fname {
-                return origin is .Workspace && gate.self_rule is .KeepWorkspace
-            }
-            match gate.closures.get_view(pid) {
-                .Some(cl) => cl.contains(name)
-                .None => true
-            }
+        .Pkg { idx, origin } => {
+            if idx == ci { return origin is .Workspace && gate.self_rule is .KeepWorkspace }
+            open_dot_gate_reaches(mut gate, pkgs, ci, scope, idx)
         }
-        .Phantom => match gate.closures.get_view(pid) {
-            .Some(cl) => for d in cl.items_view() {
-                if blood.pkg_name_under(symbol, d) { break true }
-            } else { false }
-            .None => true
-        }
+        .DestPkg { idx } => idx == ci || open_dot_gate_reaches(mut gate, pkgs, ci, scope, idx)
+        .Absent => false
     }
 }
 
@@ -751,7 +784,7 @@ priv fn make_unit(unit: blood.ingest.SourceUnit, pkgs: Vec<blood.PkgMeta>, filte
 priv fn finish_blocked_plan(
     move digests: std.BTreeMap<str, blood_core.ContentDigest>, ops: [blood.ingest.DeltaOp],
     drafts: Map<u64, blood.rewrite.Migration.FilePlan>, filters: [(str, str)],
-    move blocked: Vec<RewriteBlockedJson>,
+    move blocked: Vec<RewriteBlockedJson>, fmt: blood.diag.RenderFormat,
 ) -> RewritePlan {
     let notes: Vec<RewriteNoteJson> = []
     let keys: Vec<u64> = [k for k in drafts.keys_view()]
@@ -760,8 +793,7 @@ priv fn finish_blocked_plan(
         let .Upsert { unit } = ops[oi] else { continue }
         if !matches_any_filter(unit.path, filters) { continue }
         if drafts.get_view(oi) is .Some(fp) {
-            let deduped = dedup_file_notes_by_line(unit.text, fp.notes.clone())
-            for n in deduped { notes.push(to_note_json(unit.path, unit.text, n)) }
+            push_file_notes_json(mut notes, unit.path, unit.text, fp.notes.view_of(), fmt)
         }
     }
     blocked.sort(); blocked.dedup()
@@ -976,9 +1008,10 @@ priv fn rewrite_stage_error(
     fmt: blood.diag.RenderFormat,
     hints_dir: Option<str>,
     current_version: str,
+    hint_cmd: RewriteHintCmd,
 ) -> blood.diag.Rendered needs { std.os.Libc } {
     let enriched = provide { std.sys.SystemFs } {
-        enrich_migration_hints_with(disk, .Rejected(move faults), hints_dir, current_version, .Omit)
+        enrich_migration_hints_with(disk, .Rejected(move faults), hints_dir, current_version, hint_cmd)
     }
     let msg = qv2_import_text(enriched, delta, .Compact).trim()
     rewrite_error("resolve_failed", msg, fmt, 1, [], .Multi)
@@ -1008,10 +1041,15 @@ priv fn build_rewrite_plan_with_std(
         return .Err(rewrite_error("resolve_failed", "workspace capture digest count did not match discovered files", fmt, 1))
     }
     let digests: std.BTreeMap<str, blood_core.ContentDigest> = std.BTreeMap.new()
+    let test_files: Set<str> = Set.new()
     for i in 0..program.files.len() {
         let mf = program.files[i]
-        if !blood.drive_core.pkg_external_dir(mf.path) { digests.insert(mf.path.clone(), capture.digests[i]) }
+        if !blood.drive_core.pkg_external_dir(mf.path) {
+            digests.insert(mf.path.clone(), capture.digests[i])
+            if mf.is_test { let _ = test_files.insert(mf.path.clone()) }
+        }
     }
+    let hint_cmd: RewriteHintCmd = if retired_policy is .OverlayExternal { .Omit } else { .Suggest }
     let pre_fb: blood.ingest.StageMeta.Fallback =
         if retired_policy is .OverlayExternal && has_blood_rule(migration) { .Overlay {} } else { .Skip }
     let pre_cand = try { lib.stage(capture.delta, .WhenClean, ingest_workers(), .Projection { fallback: pre_fb })? } catch {
@@ -1032,7 +1070,7 @@ priv fn build_rewrite_plan_with_std(
     }
     match allow_absent {
         .None => if orig_faults.len() > 0 {
-            return .Err(rewrite_stage_error(disk, move orig_faults, capture.delta, fmt, hints_dir, current_version))
+            return .Err(rewrite_stage_error(disk, move orig_faults, capture.delta, fmt, hints_dir, current_version, hint_cmd))
         }
         .Some(allow_std) => {
             // Also collect on fault-free stages: retired external companions on a surviving
@@ -1042,7 +1080,7 @@ priv fn build_rewrite_plan_with_std(
             )
             if orig_faults.len() > 0 {
                 if retired.ext_names.len() == 0 && retired.local_names.len() == 0 {
-                    return .Err(rewrite_stage_error(disk, move orig_faults, capture.delta, fmt, hints_dir, current_version))
+                    return .Err(rewrite_stage_error(disk, move orig_faults, capture.delta, fmt, hints_dir, current_version, hint_cmd))
                 }
                 used_retired_overlay = true
                 let meta = blood.ingest.StageMeta.Projection {
@@ -1056,7 +1094,7 @@ priv fn build_rewrite_plan_with_std(
                     // When retrying without `UnboundName`, keep the original staging faults so
                     // unrelated M2 errors are reported without overlay noise.
                     let shown = if had_unbound { std.mem.take(mut pre_cand.faults) } else { move orig_faults }
-                    return .Err(rewrite_stage_error(disk, move shown, capture.delta, fmt, hints_dir, current_version))
+                    return .Err(rewrite_stage_error(disk, move shown, capture.delta, fmt, hints_dir, current_version, hint_cmd))
                 }
             }
         }
@@ -1149,7 +1187,7 @@ priv fn build_rewrite_plan_with_std(
 
     let self_rule: OpenDotSelfRule = if retired_policy is .OverlayExternal { .SkipAll } else { .KeepWorkspace }
     let dot_gate = build_open_dot_gate(
-        pkgs, pkg_names, origins, lock, frozen_origin, retired, active_migration, self_rule,
+        pkgs, pkg_names, origins, frozen_origin, retired, active_migration, self_rule,
     ) { full =>
         match pre_proj.find_public(full) {
             .Some(sym) => .Some(sym.owner_path)
@@ -1166,11 +1204,18 @@ priv fn build_rewrite_plan_with_std(
     for oi in scan_order {
         let .Upsert { unit } = ops[oi] else { continue }
         let meta = make_unit(unit, pkgs, filters)
-        let fp = match (try plan.scan_file(unit.text, meta, mut session) { surf => pre_proj.project(surf, unit.path) }) {
+        let caller_idx = open_dot_caller(dot_gate, pkgs, unit.path)
+        let file_is_test = test_files.contains(unit.path)
+        let fp = match (try plan.scan_file(
+            unit.text, meta, mut session,
+            { sym, is_test_item =>
+                let scope: blood.query.FormBatch = if file_is_test || is_test_item { .Test } else { .Ordinary }
+                open_dot_gate_allows(mut dot_gate, pkgs.view_of(), caller_idx, scope, sym)
+            },
+        ) { surf => pre_proj.project(surf, unit.path) }) {
             .Ok(v) => v
             .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_error("resolve_failed", "`${unit.path}`: $message", fmt, 1))
         }
-        fp.retain_open_dot_notes { sym => open_dot_gate_allows(dot_gate, pkgs, unit.path, sym) }
         for (th, off) in fp.decl_sites { decl_sites.insert(th, (unit.path.clone(), off)) }
         for th in fp.moved_decls { let _ = moved_decls.insert(th) }
         for b in fp.blocked { blocked.push(to_blocked_json(unit.path, unit.text, b.at, b.symbol, b.message)) }
@@ -1206,7 +1251,7 @@ priv fn build_rewrite_plan_with_std(
             push_rule_blocker(mut blocked, .Some(mv.target), mv.from, "cannot rename to `${blood.print.escape_path(mv.to)}`: no editable source declaration was found", ops, locs)
         }
     }
-    if blocked.len() > 0 { return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, move blocked)) }
+    if blocked.len() > 0 { return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, move blocked, fmt)) }
 
     let post_blocked = match verify_staged_plan(
         lib, capture.delta, plan, scan_order.view_of(), mut drafts, locs, filters, fmt, mut session,
@@ -1215,7 +1260,7 @@ priv fn build_rewrite_plan_with_std(
         .Ok(b) => b
         .Err(err) => return .Err(err)
     }
-    if post_blocked.len() > 0 { return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, move post_blocked)) }
+    if post_blocked.len() > 0 { return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, move post_blocked, fmt)) }
 
     let retired_remaining = false
     if retired_policy is .OverlayExternal { probe: .CheckRemaining, .. } {
@@ -1242,7 +1287,7 @@ priv fn build_rewrite_plan_with_std(
         let .Upsert { unit } = ops[oi] else { continue }
         if !matches_any_filter(unit.path, filters) { continue }
         let .Some(fp) = drafts.remove(oi) else { continue }
-        let file_notes = dedup_file_notes_by_line(unit.text, move fp.notes)
+        let file_notes = if fmt is .Json { move fp.notes } else { dedup_file_notes_by_line(unit.text, move fp.notes) }
         if fp.edits.len() > 0 || file_notes.len() > 0 {
             files.insert(unit.path.clone(), PlannedFile { edits: fp.edits, notes: file_notes })
         }

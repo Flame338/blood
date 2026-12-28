@@ -587,11 +587,11 @@ test "migration hints enrich rewrite staging failures and live ui.motion.SNAP.en
         let pol: RetiredPolicy = .OverlayExternal { allow_absent_std_dest: false }
         let hints_dir: Option<str> = .Some(migs)
 
-        // (1) `.Ignore` (no overlay) enriches staging failures without a circular rewrite command.
+        // (1) `.Ignore` (ad-hoc `RULES.blood`) keeps the non-circular `blood rewrite --to` hint.
         let .Ok(d_ign) = discover_rewrite_program(mut disk, ws) else { assert false; return }
         let .Err(e_ign) = build_rewrite_plan_with_std(mut disk, ws, move d_ign, lib, "m", m24, .None, filters.view_of(), .Compact, .Ignore, hints_dir, "0.0.26") else { assert false; return }
         assert e_ign.text.contains(want_spring) && e_ign.text.contains(want_snap) && e_ign.text.contains(want_srgb)
-        assert !e_ign.text.contains("blood rewrite --to")
+        assert e_ign.text.contains("(run `blood rewrite --to 0.0.24`)")
 
         // (2) `.OverlayExternal` with empty `retired` (both `pkg/motion` and `pkg/color` absent).
         let rename_only = blood.rewrite.Migration.parse("""

@@ -92,7 +92,7 @@ priv fn run_plan_fixture(
     let plan = make_plan_fixture(mig_src, names, origins, external)?
     let session = Migration.Session {}
     let unit = test_unit("src/app.blood")
-    let fp = plan.scan_file(src, unit, mut session) { surf => project_names(names, surf) }?
+    let fp = plan.scan_file(src, unit, mut session, { _, _ => true }) { surf => project_names(names, surf) }?
     let blocked = plan.blocked.clone()
     if blocked.len() == 0 && fp.blocked.len() == 0 {
         let (post_names, remap) = post_names_fixture(names, plan)
@@ -471,7 +471,7 @@ test "migration rename blocks local moves atomically on shadows, captures, dot c
     assert alias_plan.blocked.len() == 0
     let alias_src = "namespace t\npub fn AliasA() -> u64 { 1 }\npub fn call() -> u64 { AliasA() }\n"
     let alias_session = Migration.Session {}
-    let alias_fp = alias_plan.scan_file(alias_src, test_unit("t.blood"), mut alias_session) { surf => project_names(names, surf) }?
+    let alias_fp = alias_plan.scan_file(alias_src, test_unit("t.blood"), mut alias_session, { _, _ => true }) { surf => project_names(names, surf) }?
     let (ap_names, ap_remap) = post_names_fixture(names, alias_plan)
     alias_plan.verify_file(alias_src, test_unit("t.blood"), mut alias_fp, ap_remap, mut alias_session) { surf => project_names(ap_names, surf) }?
     assert alias_fp.blocked.len() == 0 && alias_fp.notes.len() == 0
@@ -575,9 +575,9 @@ test "migration rename guards path-growth capture, dot owners, bad spans, and pr
 
     // Misaligned `self_targets` fails closed with `Error.Kind.Resolve` in both phases.
     let session = Migration.Session {}
-    let init_fail = try bad_plan.scan_file(bad_src, test_unit("a.blood"), mut session) { _ => (bad_names.clone(), []) }
+    let init_fail = try bad_plan.scan_file(bad_src, test_unit("a.blood"), mut session, { _, _ => true }) { _ => (bad_names.clone(), []) }
     assert init_fail is .Err(Error { kind: .Resolve, .. })
-    let fp = bad_plan.scan_file(bad_src, test_unit("a.blood"), mut session) { surf => project_names(bad_names, surf) }?
+    let fp = bad_plan.scan_file(bad_src, test_unit("a.blood"), mut session, { _, _ => true }) { surf => project_names(bad_names, surf) }?
     let ver_fail = try bad_plan.verify_file(bad_src, test_unit("a.blood"), mut fp, Map.new(), mut session) { _ => (bad_names.clone(), []) }
     assert ver_fail is .Err(Error { kind: .Resolve, .. })
 }
@@ -619,11 +619,11 @@ test "migration rename guards dot companions, bindings, reverse owners, observe-
     let min_unit = test_unit("src/min.blood")
     let min_sess = Migration.Session {}
     let min_stay = make_plan_fixture("Migration { rules: [.Rename { from: \"ext.box_norm\", to: \"ext.Box.norm\" }] }", min_all, origins, min_ext)?
-    let min_fp = min_stay.scan_file(min_src, min_unit, mut min_sess) { surf => project_names(min_post, surf) }?
+    let min_fp = min_stay.scan_file(min_src, min_unit, mut min_sess, { _, _ => true }) { surf => project_names(min_post, surf) }?
     min_stay.verify_file(min_src, min_unit, mut min_fp, Map.new(), mut min_sess) { surf => project_names(min_post, surf) }?
     assert min_fp.blocked.len() == 0 && min_fp.notes.len() == 1 && min_fp.notes[0].symbol == "ext.box_norm" && min_fp.notes[0].message.contains("companion candidate")
     let min_move = make_plan_fixture("Migration { rules: [.Rename { from: \"ext.Box\", to: \"ext.Other\" }, .Rename { from: \"ext.box_norm\", to: \"ext.Box.norm\" }] }", min_all, origins, min_ext)?
-    let min_mfp = min_move.scan_file(min_src, min_unit, mut min_sess) { surf => project_names(min_post, surf) }?
+    let min_mfp = min_move.scan_file(min_src, min_unit, mut min_sess, { _, _ => true }) { surf => project_names(min_post, surf) }?
     min_move.verify_file(min_src, min_unit, mut min_mfp, Map.new(), mut min_sess) { surf => project_names(min_post, surf) }?
     assert min_mfp.blocked.len() == 0 && min_mfp.notes.len() == 0
 
@@ -681,7 +681,7 @@ test "migration rename guards dot companions, bindings, reverse owners, observe-
     )?
     let obs_src = "namespace app\npub fn read() -> u64 { size() }\n"
     let obs_unit = test_unit("other/use.blood", .ObserveOnly)
-    let obs_fp = obs_plan.scan_file(obs_src, obs_unit, mut session) { surf => project_names(obs_names, surf) }?
+    let obs_fp = obs_plan.scan_file(obs_src, obs_unit, mut session, { _, _ => true }) { surf => project_names(obs_names, surf) }?
     assert obs_fp.edits.len() == 0 && !obs_fp.has_local_edit
     let (obs_post, obs_remap) = post_names_fixture(obs_names, obs_plan)
     obs_plan.verify_file(obs_src, obs_unit, mut obs_fp, obs_remap, mut session) { surf => project_names(obs_post, surf) }?
@@ -809,7 +809,7 @@ test "migration overlay skips unqual_key, syncs by_hash, and drains 3+ rejected 
     for s in ["std.NotFound", "ext.Old", "ext.box_norm", "ext.B"] { let _ = ov_ext.insert(s.clone()) }
     let pin_plan = make_plan_fixture("Migration { rules: [.Rename { from: \"std.NotFound\", to: \"app.Tr_for_New\" }] }", ov_pre, origins, ov_ext)?
     let pin_src = "namespace app\npub fn f(x: NotFound) -> NotFound { x }\n"
-    let pin_fp = pin_plan.scan_file(pin_src, unit, mut session) { surf => project_names(ov_pre, surf) }?
+    let pin_fp = pin_plan.scan_file(pin_src, unit, mut session, { _, _ => true }) { surf => project_names(ov_pre, surf) }?
     let pin_post = test_names(["std.NotFound"])
     blood.Names.bind(mut pin_post, "app.Tr_for_New", blood.Hash { a: 999, b: 1, c: 0, d: 0 })
     pin_plan.verify_file(pin_src, unit, mut pin_fp, Map.new(), mut session) { surf => project_names(pin_post, surf) }?
@@ -819,7 +819,7 @@ test "migration overlay skips unqual_key, syncs by_hash, and drains 3+ rejected 
     // empty `by_hash` stays empty; stale `unqual_key` on a moving external target is removed.
     let bh_plan = make_plan_fixture("Migration { rules: [.Rename { from: \"ext.Old\", to: \"ext.New\" }, .Rename { from: \"ext.box_norm\", to: \"ext.Box.norm\" }, .Rename { from: \"ext.B\", to: \"ext.Old\" }] }", ov_pre, origins, ov_ext)?
     let bh_src = "namespace app\npub struct S<T = ext.Old> {}\n"
-    let bh_fp = bh_plan.scan_file(bh_src, unit, mut session) { surf => project_names(ov_pre, surf) }?
+    let bh_fp = bh_plan.scan_file(bh_src, unit, mut session, { _, _ => true }) { surf => project_names(ov_pre, surf) }?
     let bh_post = test_names([])
     let .Some(old_h) = ov_pre.bindings.get_cloned("ext.Old") else { assert false; return }
     let .Some(box_h) = ov_pre.bindings.get_cloned("ext.Box") else { assert false; return }
@@ -991,7 +991,7 @@ test "migration open-dot notes suppress paired merges, contradictory owners, and
     let fb_sess = Migration.Session { fallback: .Some(Box.new(move fb)) }
     let fb_fp = fb_plan.scan_file(
         "namespace app\npub fn g(x: u64) { let _ = x.set(2u64) }\n",
-        test_unit("src/g.blood"), mut fb_sess,
+        test_unit("src/g.blood"), mut fb_sess, { _, _ => true },
     ) { surf => project_names(fb_live, surf) }?
     assert fb_fp.blocked.len() == 0 && fb_fp.notes.len() == 0
 
@@ -1023,17 +1023,26 @@ test "migration open-dot notes suppress paired merges, contradictory owners, and
     )?
     assert ln_blk.any { b => b.symbol == "app.A" }
 
-    // `retain_open_dot_notes` removes only untyped open-dot notes, keeping direct reference notes.
+    // `allow_dot_note` gates only untyped open-dot notes (passing `is_test_item`), keeping direct
+    // reference notes and local `.Move` blockers.
     let ret_plan = make_plan_fixture(
         "Migration { rules: [.Note { symbol: \"ui.Sel.gone\", message: \"receiver dot call check\" }] }",
         pm_names, origins, pm_ext,
     )?
     let ret_sess = Migration.Session {}
+    let ret_src = "namespace app\npub fn h(x: ui.Sel) { let _ = ui.Sel.gone(x); let _ = x.gone() }\ntest \"t\" { let x = 0u64; let _ = x.gone() }\n"
     let ret_fp = ret_plan.scan_file(
-        "namespace app\npub fn h(x: ui.Sel) { let _ = ui.Sel.gone(x); let _ = x.gone() }\n",
-        test_unit("src/h.blood"), mut ret_sess,
+        ret_src, test_unit("src/h.blood"), mut ret_sess, { _, is_test => is_test },
     ) { surf => project_names(pm_names, surf) }?
     assert ret_fp.notes.len() == 2
-    ret_fp.retain_open_dot_notes { _ => false }
-    assert ret_fp.notes.len() == 1 && ret_fp.notes[0].message == "receiver dot call check"
+    assert ret_fp.notes[0].message == "receiver dot call check"
+    assert ret_fp.notes[1].message.contains("may target `ui.Sel.gone`")
+    let blk_plan = make_plan_fixture(
+        "Migration { rules: [.Rename { from: \"app.A\", to: \"app.B\" }] }",
+        ln_names, origins,
+    )?
+    let blk_fp = blk_plan.scan_file(
+        lm_src, test_unit("src/b.blood"), mut ret_sess, { _, _ => false },
+    ) { surf => project_names(ln_names, surf) }?
+    assert blk_fp.blocked.len() == 1 && blk_fp.blocked[0].symbol == "app.A"
 }
