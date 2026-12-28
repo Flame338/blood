@@ -54,6 +54,27 @@ priv fn kz_is_ident_start(c: u8) -> bool {
     std.text.is_ascii_alpha(c) || c == '_'
 }
 
+/// Matches a Blood raw-string opener `r#*"` at `pos` (caller checks the preceding word boundary),
+/// returning `(hash_count, body_start)`.
+priv fn kz_raw_str_open(b: [u8], pos: u64) -> Option<(u64, u64)> {
+    let n: u64 = b.len()
+    if pos >= n || b[pos] != 'r' { return .None }
+    let k: u64 = pos + 1u64
+    while k < n && b[k] == '#' { k += 1u64 }
+    if k < n && b[k] == '"' { .Some((k - pos - 1u64, k + 1u64)) } else { .None }
+}
+
+/// Whether `b[pos..]` starts with `"` followed by `hashes` `#` bytes.
+priv fn kz_raw_str_close(b: [u8], pos: u64, hashes: u64) -> bool {
+    if pos + hashes >= b.len() || b[pos] != '"' { return false }
+    let k: u64 = 1u64
+    while k <= hashes {
+        if b[pos + k] != '#' { return false }
+        k += 1u64
+    }
+    true
+}
+
 /// First index `>= from` where `needle` starts in `b`, or `.None`.
 priv fn kz_find_from(b: [u8], from: u64, needle: str) -> Option<u64> {
     let nlen: u64 = needle.len()
@@ -112,26 +133,18 @@ priv fn kz_lex_scan_bytes(mut st: KzLexState, b: [u8], mode: KzLexMode, mut out:
                 i += 1u64
             }
         } else if st.raw_hashes is .Some(rh) {
-            if ch == '"' && i + rh < n {
-                let ok_end: bool = true
-                let k: u64 = 1u64
-                while ok_end && k <= rh {
-                    if b[i + k] != '#' { ok_end = false }
-                    k += 1u64
+            if kz_raw_str_close(b, i, rh) {
+                let end: u64 = i + 1u64 + rh
+                if keep {
+                    kz_lex_push_slice(mut out, b, i, end)
+                } else if inline && emit && rh > 0u64 {
+                    out.push_byte('#')
+                } else if blank && emit {
+                    out.push_byte(' ')
                 }
-                if ok_end {
-                    let end: u64 = i + 1u64 + rh
-                    if keep {
-                        kz_lex_push_slice(mut out, b, i, end)
-                    } else if inline && emit && rh > 0u64 {
-                        out.push_byte('#')
-                    } else if blank && emit {
-                        out.push_byte(' ')
-                    }
-                    i = end
-                    st.raw_hashes = .None
-                    continue
-                }
+                i = end
+                st.raw_hashes = .None
+                continue
             }
             if keep { out.push_byte(ch) }
             i += 1u64
@@ -202,16 +215,14 @@ priv fn kz_lex_scan_bytes(mut st: KzLexState, b: [u8], mode: KzLexMode, mut out:
                 if emit { out.push_byte(if inline { '\'' } else { ' ' }) }
                 i += 2u64
             } else if ch == 'r' {
-                let k: u64 = i + 1u64
-                while k < n && b[k] == '#' { k += 1u64 }
-                if k < n && b[k] == '"' {
-                    st.raw_hashes = .Some(k - i - 1u64)
+                if kz_raw_str_open(b, i) is .Some((rh, body)) {
+                    st.raw_hashes = .Some(rh)
                     if keep {
-                        kz_lex_push_slice(mut out, b, i, k + 1u64)
+                        kz_lex_push_slice(mut out, b, i, body)
                     } else if emit {
                         out.push_byte(if inline { '"' } else { ' ' })
                     }
-                    i = k + 1u64
+                    i = body
                 } else {
                     if keep || emit { out.push_byte(ch) }
                     i += 1u64

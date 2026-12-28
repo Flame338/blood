@@ -387,13 +387,17 @@ test "check 9b line matchers catch shebangs, heredocs, inline -c, and .blood spa
     assert kaizen_py_guard_line_hits("python3 -c\\\"print(1)\\\"")
     assert kaizen_py_guard_line_hits("python3 -c\\'pass\\'")
     assert !kaizen_py_guard_line_hits("python3 -Wonce script.py")
-    assert !kaizen_py_guard_line_hits("python3 -W -c script.py")
+    assert kaizen_py_guard_line_hits("python3 -W -c script.py")
+    assert kaizen_py_guard_line_hits("python3 -W \"ignore:foo bar\" -c 'pass'")
+    assert kaizen_py_guard_line_hits("python3 -W \"python3 -c 'pass'\"")
+    assert kaizen_py_guard_line_hits("python3 python3 -c 'pass'")
     assert !kaizen_py_guard_line_hits("python.exefoo -c 'pass'")
     assert kaizen_py_guard_blood_line_hits("std.sys.command(\"python.exe\")", false)
     assert kaizen_py_guard_blood_line_hits("std.sys.command(\"C:\\\\Python312\\\\python3.exe\")", false)
     assert kaizen_py_guard_blood_line_hits("std.sys.command(r\"C:\\Python312\\python.exe\")", false)
     assert kaizen_py_guard_blood_line_hits("std.sys.command(r#\"python3\"#)", false)
-    assert kaizen_py_guard_blood_line_hits("std.sys.command(br#\"/usr/bin/python3\"#)", false)
+    assert kaizen_py_guard_blood_line_hits("execv(c\"/usr/bin/python3\", argv)", false)
+    assert !kaizen_py_guard_blood_line_hits("std.sys.command(br#\"/usr/bin/python3\"#)", false)
     assert kaizen_py_guard_blood_line_hits("let a = [r#\"python3\"#, r\"-c\", \"pass\"]", false)
     assert kaizen_py_guard_blood_line_hits("let a = [r#\"/usr/bin/env\"#, \"python3\"]", false)
     assert kaizen_py_guard_blood_line_hits("let c = shell(\"python3 -c\\\"print(1)\\\"\")", false)
@@ -412,6 +416,20 @@ test "check 9b line matchers catch shebangs, heredocs, inline -c, and .blood spa
     assert kaizen_py_guard_blood_hits("let langs = [\n  \"python\",\n  \"rust\",\n]\n").len() == 0u64
     assert kaizen_py_guard_blood_hits("let s = \"(\"\nlet x = \"python3\"\n").len() == 0u64
     assert kaizen_py_guard_blood_hits("let c = '('\nlet x = \"python3\"\n").len() == 0u64
+    // Block-string and interpolated delimiters inside wrapped argv lists do not close depth early.
+    let w5 = kaizen_py_guard_blood_hits("let argv = [\n  \"/usr/bin/env\",\n  \"\"\"\n  NOTE=ok)\n  \"\"\",\n  \"python3\",\n]\n")
+    assert w5.len() == 1u64 && w5[0u64].0 == 1u64
+    let w6 = kaizen_py_guard_blood_hits("let argv = [\n  \"/usr/bin/env\",\n  \"\"\"\n  NOTE=ok]\n  \"\"\",\n  \"python3\",\n]\n")
+    assert w6.len() == 1u64 && w6[0u64].0 == 1u64
+    let w7 = kaizen_py_guard_blood_hits("let argv = [\n  \"/usr/bin/env\",\n  \"$$\x7bf(\")\")\x7d\",\n  \"python3\",\n]\n")
+    assert w7.len() == 1u64 && w7[0u64].0 == 1u64
+    // Repeated embedded raw openers and repeated -W option-value candidates stay linear.
+    let raw_rep: str = "let s = r##\"${std.text.repeat("[r#\"x", 4000u64)}python\"##"
+    assert !kaizen_py_guard_blood_line_hits(raw_rep, false)
+    let unclosed_rep: str = "${std.text.repeat("[r#\"x", 4000u64)}python"
+    assert !kaizen_py_guard_blood_line_hits(unclosed_rep, false)
+    let wx_rep: str = "${std.text.repeat("python.exe -W ", 4000u64)}x"
+    assert !kaizen_py_guard_line_hits(wx_rep)
     assert kaizen_py_guard_allowlist(false).len() == 3u64
     assert kaizen_py_guard_allowlist(true).len() == 5u64
 }
