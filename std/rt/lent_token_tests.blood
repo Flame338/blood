@@ -450,20 +450,17 @@ test "hog loan and combined loan merge within bounded cap and without overflow" 
     assert pool_hog_lent_due(4, 4, 2, 0) == 2
     assert pool_hog_lent_due(4, 4, 4, 0) == 2
     assert pool_hog_lent_due(4, 8, 8, 0) == 2
-    // 4 sleepers (sleep_lent = 1) + 0 hogs: overdue includes the 4 sleepers, capped at target / 2.
-    let h4 = pool_hog_lent_due(4, 4, 4, 1)
-    assert h4 == 2
-    assert pool_lent_total(4, 64, 1, h4) == 3
-    // 8 sleepers (sleep_lent = 5 or 6) + 1 hog (overdue = 9): still lends past sleep_lent.
-    let h8a = pool_hog_lent_due(4, 9, 9, 5)
-    assert h8a == 2
-    assert pool_lent_total(4, 64, 5, h8a) == 7
-    let h8b = pool_hog_lent_due(4, 9, 9, 6)
-    assert h8b == 2
-    assert pool_lent_total(4, 64, 6, h8b) == 8
-    // Overdue already covered by sleep_lent (or 0 when !queued) preserves sleep_lent.
+    // 4 sleepers (sleep_lent = 1) + 0 confirmed CPU hogs: no extra hog loan.
+    assert pool_hog_lent_due(4, 4, 0, 1) == 0
+    assert pool_lent_total(4, 64, 1, 0) == 1
+    // 8 sleepers (sleep_lent = 5) + 1 confirmed CPU hog (p_held = 9): lends 1 past sleep_lent.
+    let h8 = pool_hog_lent_due(4, 9, 1, 5)
+    assert h8 == 1
+    assert pool_lent_total(4, 64, 5, h8) == 6
+    // Unused sleep_lent headroom (p_held < target + sleep_lent) suppresses an extra hog loan.
+    assert pool_hog_lent_due(4, 9, 1, 6) == 0
     assert pool_hog_lent_due(4, 6, 2, 3) == 0
-    assert pool_hog_lent_due(4, 6, 4, 3) == 1
+    assert pool_hog_lent_due(4, 7, 3, 3) == 2
     assert pool_lent_total(4, 64, 3, 0) == 3
     // Cap and zero-target clamping plus saturation.
     assert pool_lent_total(0, 64, 1, 1) == 0
@@ -471,10 +468,359 @@ test "hog loan and combined loan merge within bounded cap and without overflow" 
     assert pool_lent_total(4, 2, 1, 2) == 0
     assert pool_lent_total(4, 6, 1, 2) == 2
     assert pool_hog_lent_due(std.u64.MAX, std.u64.MAX, std.u64.MAX, 0) == std.u64.MAX / 2
+    assert pool_hog_lent_due(std.u64.MAX, std.u64.MAX, std.u64.MAX, 1) == std.u64.MAX / 2
     assert pool_lent_total(4, std.u64.MAX, std.u64.MAX, std.u64.MAX) == std.u64.MAX - 4
 }
 
+test "hog gate requires aged queue, real CPU advance, and higher constrained threshold" {
+    let aged = POOL_HOG_QUEUE_AGE_NS
+    // Fresh enqueues, zero target, and high memory pressure suppress hog loans.
+    assert pool_hog_budget(HogGateInput {
+        target: 4, queue_age_ns: 0, spin_suppressed: false, mem_pressure: false,
+        sleep_overshot: false,
+    }) == .Suppressed
+    assert pool_hog_budget(HogGateInput {
+        target: 4, queue_age_ns: 1_000, spin_suppressed: false, mem_pressure: false,
+        sleep_overshot: false,
+    }) == .Suppressed
+    assert pool_hog_budget(HogGateInput {
+        target: 4, queue_age_ns: aged - 1, spin_suppressed: false, mem_pressure: false,
+        sleep_overshot: false,
+    }) == .Suppressed
+    assert pool_hog_budget(HogGateInput {
+        target: 0, queue_age_ns: aged, spin_suppressed: false, mem_pressure: false,
+        sleep_overshot: false,
+    }) == .Suppressed
+    assert pool_hog_budget(HogGateInput {
+        target: 4, queue_age_ns: aged, spin_suppressed: false, mem_pressure: true,
+        sleep_overshot: false,
+    }) == .Suppressed
+    assert pool_hog_budget(HogGateInput {
+        target: 1, queue_age_ns: aged, spin_suppressed: true, mem_pressure: true,
+        sleep_overshot: false,
+    }) == .Suppressed
+    assert pool_hog_cpu_threshold_ns(.Suppressed) == 0
+
+    // Normal multi-worker pool uses the 2 ms threshold; target == 1, POOL_SPIN_SUPPRESS_OFF,
+    // and monitor sleep overshoot raise it to 10 ms instead of blocking sustained-hog rescue.
+    let norm = pool_hog_budget(HogGateInput {
+        target: 4, queue_age_ns: aged, spin_suppressed: false, mem_pressure: false,
+        sleep_overshot: false,
+    })
+    assert norm == .Normal
+    assert pool_hog_cpu_threshold_ns(norm) == POOL_PREEMPT_QUANTUM_NS
+    assert pool_hog_budget(HogGateInput {
+        target: 1, queue_age_ns: aged, spin_suppressed: false, mem_pressure: false,
+        sleep_overshot: false,
+    }) == .Constrained
+    assert pool_hog_budget(HogGateInput {
+        target: 1, queue_age_ns: aged, spin_suppressed: true, mem_pressure: false,
+        sleep_overshot: false,
+    }) == .Constrained
+    assert pool_hog_budget(HogGateInput {
+        target: 4, queue_age_ns: aged, spin_suppressed: true, mem_pressure: false,
+        sleep_overshot: false,
+    }) == .Constrained
+    let over = pool_hog_budget(HogGateInput {
+        target: 4, queue_age_ns: aged, spin_suppressed: false, mem_pressure: false,
+        sleep_overshot: true,
+    })
+    assert over == .Constrained
+    assert pool_hog_cpu_threshold_ns(over) == POOL_HOG_CONSTRAINED_CPU_NS
+    assert POOL_HOG_CONSTRAINED_CPU_NS > POOL_PREEMPT_QUANTUM_NS
+
+    // Per-slot hog fields live strictly in the second half of the 128-byte stats line.
+    assert ST_CPU_CLOCK + 8 <= ST_HOG_MOVES
+    assert ST_HOG_MOVES + 8 == ST_HOG_CPU_NS
+    assert ST_HOG_CPU_NS + 8 == ST_HOG_LAST_CPU_NS
+    assert ST_HOG_LAST_CPU_NS + 8 == ST_HOG_LAST_NS
+    assert ST_HOG_LAST_NS + 8 == ST_HOG_STATE
+    assert ST_HOG_STATE + 8 == ST_HOG_BLK_GEN
+    assert ST_HOG_BLK_GEN + 8 <= POOL_SLOT_STATS_STRIDE
+
+    // Per-thread CPU step: unavailable fails closed; wall-clock-only throttle pauses do not lend.
+    let q = POOL_PREEMPT_QUANTUM_NS
+    let cq = POOL_HOG_CONSTRAINED_CPU_NS
+    let base: u64 = 50_000_000
+    let t0: u64 = 10_000_000
+    let empty = HogSlotState {}
+    let s0 = HogSlotState { base_cpu_ns: base, last_cpu_ns: base, last_ns: t0, confirmed: false }
+    assert pool_hog_cpu_step(empty, 0, t0, q) == .Unavailable
+    assert pool_hog_cpu_step(s0, 0, t0 + 1_000_000, q) == .Unavailable
+    assert pool_hog_cpu_step(s0, base, 0, q) == .Unavailable
+    assert pool_hog_cpu_step(empty, base, t0, q) == .Tracking(s0)
+    assert pool_hog_cpu_step(s0, base, t0 + 1_000_000, q) == .Tracking(s0)
+    assert pool_hog_cpu_step(s0, base + 1_000_000, t0 + 1_000_000, q) == .Tracking(HogSlotState {
+        base_cpu_ns: base, last_cpu_ns: base + 1_000_000, last_ns: t0 + 1_000_000,
+        confirmed: false,
+    })
+    assert pool_hog_cpu_step(s0, base + q - 1, t0 + 1_000_000, q) == .Tracking(HogSlotState {
+        base_cpu_ns: base, last_cpu_ns: base + q - 1, last_ns: t0 + 1_000_000, confirmed: false,
+    })
+    let c0 = HogSlotState {
+        base_cpu_ns: base, last_cpu_ns: base + q, last_ns: t0 + 1_000_000, confirmed: true,
+    }
+    assert pool_hog_cpu_step(s0, base + q, t0 + 1_000_000, q) == .Confirmed(c0)
+    // Constrained (target == 1 or throttled) rejects 2 ms and confirms at 10 ms CPU advance.
+    assert pool_hog_cpu_step(s0, base + q, t0 + 1_000_000, cq) == .Tracking(HogSlotState {
+        base_cpu_ns: base, last_cpu_ns: base + q, last_ns: t0 + 1_000_000, confirmed: false,
+    })
+    assert pool_hog_cpu_step(s0, base + cq - 1, t0 + 1_000_000, cq) == .Tracking(HogSlotState {
+        base_cpu_ns: base, last_cpu_ns: base + cq - 1, last_ns: t0 + 1_000_000, confirmed: false,
+    })
+    assert pool_hog_cpu_step(s0, base + cq, t0 + 1_000_000, cq) == .Confirmed(HogSlotState {
+        base_cpu_ns: base, last_cpu_ns: base + cq, last_ns: t0 + 1_000_000, confirmed: true,
+    })
+    // Zero threshold fails closed; backward CPU or monotonic clock re-baselines without wrapping.
+    assert pool_hog_cpu_step(s0, base + 100_000_000, t0 + 1_000_000, 0) == .Tracking(HogSlotState {
+        base_cpu_ns: base, last_cpu_ns: base + 100_000_000, last_ns: t0 + 1_000_000,
+        confirmed: false,
+    })
+    assert pool_hog_cpu_step(s0, base - 1, t0 + 1_000_000, q) == .Tracking(HogSlotState {
+        base_cpu_ns: base - 1, last_cpu_ns: base - 1, last_ns: t0 + 1_000_000, confirmed: false,
+    })
+    assert pool_hog_cpu_step(c0, base + q, t0, q) == .Tracking(HogSlotState {
+        base_cpu_ns: base + q, last_cpu_ns: base + q, last_ns: t0, confirmed: false,
+    })
+
+    // Repeated identical CPU readings after confirmation stay within hysteresis, then expire and
+    // re-baseline so the slot must earn a fresh threshold_ns of CPU advance.
+    let tc = c0.last_ns
+    assert pool_hog_cpu_step(c0, base + q, tc + POOL_HOG_SAMPLE_NS, q) == .Confirmed(c0)
+    assert pool_hog_cpu_step(c0, base + q, tc + POOL_HOG_STALE_NS - 1, q) == .Confirmed(c0)
+    let exp = HogSlotState {
+        base_cpu_ns: base + q, last_cpu_ns: base + q, last_ns: tc + POOL_HOG_STALE_NS,
+        confirmed: false,
+    }
+    assert pool_hog_cpu_step(c0, base + q, tc + POOL_HOG_STALE_NS, q) == .Tracking(exp)
+    assert pool_hog_cpu_step(exp, base + q + 1_000_000, exp.last_ns + 1_000_000, q)
+        == .Tracking(HogSlotState {
+            base_cpu_ns: base + q, last_cpu_ns: base + q + 1_000_000,
+            last_ns: exp.last_ns + 1_000_000, confirmed: false,
+        })
+    assert pool_hog_cpu_step(exp, base + 2 * q, exp.last_ns + 2_000_000, q)
+        == .Confirmed(HogSlotState {
+            base_cpu_ns: base + q, last_cpu_ns: base + 2 * q,
+            last_ns: exp.last_ns + 2_000_000, confirmed: true,
+        })
+
+    // Constrained-to-normal transition with zero new CPU progress must not confirm (3 ms burned
+    // under 10 ms stays unconfirmed when threshold drops to 2 ms until CPU actually advances).
+    let cpu3 = base + 3_000_000
+    let c3 = HogSlotState { base_cpu_ns: base, last_cpu_ns: cpu3, last_ns: t0, confirmed: true }
+    let d3 = HogSlotState { base_cpu_ns: base, last_cpu_ns: cpu3, last_ns: t0, confirmed: false }
+    assert pool_hog_cpu_step(c3, cpu3, t0 + 1_000_000, cq) == .Tracking(d3)
+    assert pool_hog_cpu_step(d3, cpu3, t0 + 2_000_000, q) == .Tracking(d3)
+    assert pool_hog_cpu_step(d3, cpu3 + 1_000, t0 + 2_000_000, q) == .Confirmed(HogSlotState {
+        base_cpu_ns: base, last_cpu_ns: cpu3 + 1_000, last_ns: t0 + 2_000_000, confirmed: true,
+    })
+
+    // Continuous queue-age tracking, sleep-overshoot detection, and bounded overshoot cooldown.
+    assert pool_hog_queue_since(0, 0) == 0
+    assert pool_hog_queue_since(0, 100) == 100
+    assert pool_hog_queue_since(100, 5_000_000) == 100
+    assert pool_hog_queue_since(5_000_000, 200) == 200
+    assert !pool_hog_sleep_overshot(0, 2_000_000, 50_000_000)
+    assert !pool_hog_sleep_overshot(10_000_000, 0, 50_000_000)
+    assert !pool_hog_sleep_overshot(10_000_000, 2_000_000, 9_000_000)
+    let edge = 10_000_000 + 2_000_000 + POOL_HOG_CONSTRAINED_CPU_NS
+    assert !pool_hog_sleep_overshot(10_000_000, 2_000_000, edge - 1)
+    assert pool_hog_sleep_overshot(10_000_000, 2_000_000, edge)
+    assert !pool_hog_sleep_overshot(10, std.u64.MAX, std.u64.MAX)
+    let until = pool_hog_overshoot_until(0, true, t0)
+    assert until == t0 + POOL_CLOTMON_EPOCH_BASE_NS
+    assert pool_hog_overshoot_until(until, false, t0 + 2_000_000) == until
+    assert pool_hog_overshoot_until(until, false, until - 1) == until
+    assert pool_hog_overshoot_until(until, false, until) == 0
+    assert pool_hog_overshoot_until(until, false, t0 - 1) == 0
+    assert pool_hog_overshoot_until(until, false, 0) == 0
+    assert pool_hog_overshoot_until(0, true, std.u64.MAX) == std.u64.MAX
+}
+
+test "hog gate retains last successful pressure and throttle across idle disarm" {
+    let aged = POOL_HOG_QUEUE_AGE_NS
+    let cm = ClotmonState.new(ClotmonConfig.default(), 1)
+    let t0: u64 = 10_000_000
+    let idle_obs = ClotmonObs { runnable_ps: 0, queued_tasks: 0, tasks_completed: 0 }
+    let snap_hi = std.sys.TelemetrySnapshot { now_ns: t0, mem_pressure_high: true }
+    let disarm_tick = cm.tick_with_snapshot(t0, idle_obs, snap_hi)
+    assert !disarm_tick.armed
+    let telem = pool_hog_telem_record(snap_hi.mem_pressure_high, 0)
+    // Idle disarm clears POOL_SPIN_SUPPRESS_OFF, but an immediate requeue before the next
+    // controller epoch must still suppress hog loans on the retained pressure observation.
+    let t1 = t0 + 5_000_000
+    assert !cm.controller_due(t1)
+    assert pool_hog_budget(pool_hog_gate_input(4, aged, false, telem, false)) == .Suppressed
+    // Retained throttle evidence keeps the gate constrained after idle disarm clears spin suppress.
+    let thr = pool_hog_telem_record(false, 2)
+    assert pool_hog_budget(pool_hog_gate_input(4, aged, false, thr, false)) == .Constrained
+    // Once the next epoch is due and a clean sample succeeds, normal loans resume.
+    let t2 = disarm_tick.next_ctl_ns
+    assert cm.controller_due(t2)
+    let clean = pool_hog_telem_record(false, 0)
+    assert pool_hog_budget(pool_hog_gate_input(4, aged, false, clean, false)) == .Normal
+}
+
+test "pool_hog_scan cadence caches confirmations and invalidates promptly without syscalls" {
+    let q = POOL_PREEMPT_QUANTUM_NS
+    let cq = POOL_HOG_CONSTRAINED_CPU_NS
+    let t0: u64 = 100_000_000
+    assert !pool_hog_sample_due(0, 0)
+    assert pool_hog_sample_due(0, t0)
+    assert !pool_hog_sample_due(t0, t0 + 20_000)
+    assert !pool_hog_sample_due(t0, t0 + POOL_HOG_SAMPLE_NS - 1)
+    assert pool_hog_sample_due(t0, t0 + POOL_HOG_SAMPLE_NS)
+    assert pool_hog_sample_due(t0, t0 - 1)
+
+    if std.perf.steps() != 0 { return }
+    let page: u64 = r5_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    pool_st(page + POOL_WIDTH_OFF, POOL_SLOTS)
+    pool_st(page + POOL_SPAWNED_OFF, 1)
+    let st0 = pool_slot_stats_addr(page, 0)
+    let dq0 = page_deque_at(page, 0)
+    // Leave ST_CPU_CLOCK = 0: cached scans (.Cached) must not call thread_look.
+    lent_hold(page, 0, 0)
+    std.rt.atomic_store_at<u64>(st0 + ST_PREEMPT, 1, .Release)
+    let done0 = pool_ld(st0 + ST_COMPLETED) + pool_ld(st0 + ST_TAKEN)
+    let c3 = HogSlotState {
+        base_cpu_ns: 50_000_000, last_cpu_ns: 53_000_000, last_ns: t0, confirmed: true,
+    }
+    pool_hog_store_slot(st0, done0, 0, c3)
+    assert pool_hog_scan(page, t0 + 20_000, q, .Cached) == 1
+    // Raising threshold from 2 ms to 10 ms demotes immediately; dropping back to 2 ms without a
+    // fresh sample must not re-confirm.
+    assert pool_hog_scan(page, t0 + 40_000, cq, .Cached) == 0
+    assert pool_ld(st0 + ST_HOG_STATE) == 0
+    assert pool_hog_scan(page, t0 + 60_000, q, .Cached) == 0
+    // Staleness expiry clears confirmation and re-baselines on a cached scan.
+    pool_hog_store_slot(st0, done0, 0, c3)
+    assert pool_hog_scan(page, t0 + POOL_HOG_STALE_NS, q, .Cached) == 0
+    assert pool_ld(st0 + ST_HOG_STATE) == 0
+    assert pool_ld(st0 + ST_HOG_CPU_NS) == 53_000_000
+    // Even DQ_BLK_GEN advance (enter+exit blocking) and odd DQ_BLK_GEN both invalidate promptly.
+    pool_hog_store_slot(st0, done0, 0, c3)
+    std.rt.atomic_store_at<u64>(dq0 + DQ_BLK_GEN, 2, .Release)
+    assert pool_hog_scan(page, t0 + 80_000, q, .Cached) == 0
+    assert pool_ld(st0 + ST_HOG_CPU_NS) == 0
+    pool_hog_store_slot(st0, done0, 2, c3)
+    std.rt.atomic_store_at<u64>(dq0 + DQ_BLK_GEN, 3, .Release)
+    assert pool_hog_scan(page, t0 + 100_000, q, .Cached) == 0
+    assert pool_ld(st0 + ST_HOG_CPU_NS) == 0
+    // Job completion and losing P both invalidate promptly.
+    std.rt.atomic_store_at<u64>(dq0 + DQ_BLK_GEN, 4, .Release)
+    pool_hog_store_slot(st0, done0, 4, c3)
+    pool_stat_completed_inc(page, 0)
+    assert pool_hog_scan(page, t0 + 120_000, q, .Cached) == 0
+    assert pool_ld(st0 + ST_HOG_CPU_NS) == 0
+    let done1 = pool_ld(st0 + ST_COMPLETED) + pool_ld(st0 + ST_TAKEN)
+    pool_hog_store_slot(st0, done1, 4, c3)
+    assert pool_p_give(page, 0)
+    assert pool_hog_scan(page, t0 + 140_000, q, .Cached) == 0
+    assert pool_ld(st0 + ST_HOG_CPU_NS) == 0
+}
+
+@timeout(ms: 30000)
+test "pool_hog_scan ignores sleeping and clockless overdue slots and confirms real CPU burn" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    let page: u64 = r5_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    pool_st(page + POOL_WIDTH_OFF, POOL_SLOTS)
+    pool_st(page + POOL_SPAWNED_OFF, 3)
+    let mine = thread_cpu_clock()
+    defer thread_clock_drop(mine)
+    provide { std.os.Libc } {
+        lent_with_sleeper({ s =>
+            let st0 = pool_slot_stats_addr(page, 0)
+            let st1 = pool_slot_stats_addr(page, 1)
+            lent_hold(page, 0, s.clock.load(.Acquire))
+            lent_hold(page, 1, mine)
+            lent_hold(page, 2, 0)
+            // Simulate a 50 ms wall-clock pause (e.g. CFS throttle): all 3 slots flag ST_PREEMPT.
+            assert pool_preempt_scan(page, 10_000_000, true) == 0
+            assert pool_preempt_scan(page, 60_000_000, true) == 3
+            // First cold-branch scan records baselines only; no slot is confirmed yet.
+            assert pool_hog_scan(page, 60_000_000, POOL_PREEMPT_QUANTUM_NS, .Sample) == 0
+            assert pool_ld(st0 + ST_HOG_CPU_NS) != 0
+            assert pool_ld(st1 + ST_HOG_CPU_NS) != 0
+            assert pool_ld(pool_slot_stats_addr(page, 2) + ST_HOG_CPU_NS) == 0
+            // Another 50 ms wall-clock jump while slot 0 sleeps and slot 1 spins >= 2 ms CPU.
+            let base1 = pool_ld(st1 + ST_HOG_CPU_NS)
+            assert lent_spins_until({ =>
+                thread_look(mine).0 >= base1 + POOL_PREEMPT_QUANTUM_NS
+            })
+            assert pool_preempt_scan(page, 110_000_000, true) == 3
+            assert pool_hog_scan(page, 110_000_000, POOL_PREEMPT_QUANTUM_NS, .Sample) == 1
+            assert pool_hog_scan(page, 110_020_000, POOL_PREEMPT_QUANTUM_NS, .Cached) == 1
+            // Release slot 1 before checking the sleeper refresh so Linux hosts without readable
+            // /proc/self/task/<tid>/stat do not also count this running thread as asleep.
+            assert pool_p_give(page, 1)
+            // A slot that turns into an unannounced sleeper has its hog state refreshed/demoted.
+            pool_st(st0 + ST_HOG_CPU_NS, 1)
+            pool_st(st0 + ST_HOG_STATE, 1)
+            let _ = pool_sample_holders(page)
+            let (_, asleep) = pool_sample_holders(page)
+            assert asleep == 1
+            assert pool_ld(st0 + ST_HOG_CPU_NS) > 1
+            assert pool_ld(st0 + ST_HOG_STATE) == 0
+            // Draining the queue clears hog baselines without leaving stale state.
+            assert pool_preempt_scan(page, 120_000_000, false) == 0
+            assert pool_ld(st0 + ST_HOG_CPU_NS) == 0
+            assert pool_ld(st1 + ST_HOG_CPU_NS) == 0
+            assert pool_ld(st1 + ST_HOG_STATE) == 0
+        })?
+    }
+}
+
+test "zero monotonic clock withdraws hog loan and keeps bounded sleep loan" {
+    let t0: u64 = 100_000_000
+    assert pool_hog_queue_since(t0, 0) == 0
+    assert !pool_hog_sample_due(t0, 0)
+    assert pool_hog_overshoot_until(t0 + 1_000, true, 0) == 0
+
+    if std.perf.steps() != 0 { return }
+    let page: u64 = r5_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    pool_st(page + POOL_WIDTH_OFF, 8)
+    pool_st(page + POOL_TARGET_OFF, 2)
+    pool_st(page + POOL_SPAWNED_OFF, 1)
+    let st0 = pool_slot_stats_addr(page, 0)
+    lent_hold(page, 0, 0)
+    let done0 = pool_ld(st0 + ST_COMPLETED) + pool_ld(st0 + ST_TAKEN)
+    pool_st(st0 + ST_PREEMPT_SINCE_NS, t0)
+    std.rt.atomic_store_at<u64>(st0 + ST_PREEMPT, 1, .Release)
+    let c3 = HogSlotState {
+        base_cpu_ns: 50_000_000, last_cpu_ns: 53_000_000, last_ns: t0, confirmed: true,
+    }
+    pool_hog_store_slot(st0, done0, 0, c3)
+    // Published loan = 2 sleep + 1 hog; zero clock drops hog and clears cached evidence.
+    std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, 3, .SeqCst)
+    pool_hog_withdraw_on_zero_clock(page, 2)
+    assert pool_ld(page + POOL_LENT_OFF) == 2
+    assert pool_ld(st0 + ST_HOG_CPU_NS) == 0
+    assert pool_ld(st0 + ST_HOG_LAST_CPU_NS) == 0
+    assert pool_ld(st0 + ST_HOG_LAST_NS) == 0
+    assert pool_ld(st0 + ST_HOG_STATE) == 0
+    assert pool_ld(st0 + ST_PREEMPT_SINCE_NS) == 0
+    assert std.rt.atomic_load_at<u64>(st0 + ST_PREEMPT, .Acquire) == 0
+    assert pool_hog_scan(page, t0 + 1_000, POOL_PREEMPT_QUANTUM_NS, .Cached) == 0
+    // Repeated zero reading is idempotent; larger sleep_lent never expands a smaller loan.
+    pool_hog_withdraw_on_zero_clock(page, 2)
+    assert pool_ld(page + POOL_LENT_OFF) == 2
+    pool_hog_withdraw_on_zero_clock(page, 5)
+    assert pool_ld(page + POOL_LENT_OFF) == 2
+    // Preserved sleep loan stays bounded by carrier headroom (cap - target = 4 - 2 = 2).
+    pool_st(page + POOL_WIDTH_OFF, 4)
+    std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, 4, .SeqCst)
+    pool_hog_withdraw_on_zero_clock(page, 10)
+    assert pool_ld(page + POOL_LENT_OFF) == 2
+    // With no sleep loan, the entire published loan is withdrawn.
+    pool_hog_withdraw_on_zero_clock(page, 0)
+    assert pool_ld(page + POOL_LENT_OFF) == 0
+}
+
 test "loan cap preserves EAGAIN recovery demand after transient width shrink" {
+    if std.perf.steps() != 0 { return }
     let page: u64 = r5_zero_buf(POOL_PAGE_BYTES)
     defer rt_free(page)
     pool_st(page + POOL_WIDTH_OFF, 8)
@@ -521,13 +867,13 @@ priv fn lent_host_mem_pressure() -> bool {
     snap.mem_pressure_high
 }
 
-/// Runs in a forked child with a fresh width-2 pool so only two CPU spinners run regardless of
-/// host core count. Skips when the host lacks carrier budget, hits spawn backoff, or reports high
-/// memory pressure (which intentionally suppresses hog loans).
-priv fn lent_hog_probe_child() -> bool {
-    if sync02_fresh_pool(2) != 2 { return true }
+/// Runs in a forked child with a fresh pool of `width` so only `width` CPU spinners run regardless
+/// of host core count. Skips when the host lacks carrier budget, hits spawn backoff, or reports
+/// high memory pressure (which intentionally suppresses hog loans).
+priv fn lent_hog_probe_at(width: u64) -> bool {
+    if sync02_fresh_pool(width) != width { return true }
     let page = pool_at(0)
-    if !pool_rescue_budget_ok(page) || shared_budget_room_on(page) < 3 { return true }
+    if !pool_rescue_budget_ok(page) || shared_budget_room_on(page) < width + 1 { return true }
     if lent_host_mem_pressure() { return true }
     if !pool_ensure_first_worker_on(page) { return true }
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
@@ -596,14 +942,15 @@ priv fn lent_hog_probe_child() -> bool {
 
 @timeout(ms: 30000)
 test "a queued probe runs while every slot spins on CPU and the loan returns" {
-    if std.os.target_os() >= 2 { return }
-    assert lent_in_child(lent_hog_probe_child)?
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    assert lent_in_child({ => lent_hog_probe_at(2) })?
+    assert lent_in_child({ => lent_hog_probe_at(1) })?
 }
 
 /// Saturates a fresh width-2 pool with `target + max(1, target / 2)` (3) unannounced raw pipe
-/// readers before queueing a writer, so the 2 ms hog loan alone (cap 1, limit 3) cannot unblock
-/// the writer. Exercises the 200 ms `sleep_lent` path inside `pool_rescue_loop` (including its
-/// `rt_try_run` firewall and `pool_lent_total` merge) regardless of host core count.
+/// readers before queueing a writer, exceeding the hog-loan cap so only the 200 ms `sleep_lent`
+/// path inside `pool_rescue_loop` (including its `rt_try_run` firewall and `pool_lent_total`
+/// merge) can unblock the writer regardless of host core count.
 priv fn lent_sleep_past_hog_child() -> bool {
     if sync02_fresh_pool(2) != 2 { return true }
     let page = pool_at(0)
@@ -644,7 +991,7 @@ priv fn lent_sleep_past_hog_child() -> bool {
                         }
                         waiters.push_linear(move t)
                     }
-                    // Wait off-P until all 3 readers hold P (2 base + 1 hog loan, or sleep loan).
+                    // Wait off-P until all 3 readers hold P (2 base + 1 sleep loan).
                     let r = if inlined.load(.Acquire) {
                         false
                     } else {
@@ -692,6 +1039,6 @@ priv fn lent_sleep_past_hog_child() -> bool {
 
 @timeout(ms: 30000)
 test "a queued write runs via sleep loan when raw pipe readers fill target plus hog loan" {
-    if std.os.target_os() >= 2 { return }
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
     assert lent_in_child(lent_sleep_past_hog_child)?
 }

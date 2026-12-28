@@ -10553,8 +10553,8 @@ priv fn spawn_room_burst_scenario(width: u64) -> i32 {
         if sp_w > peak_sp { peak_sp = sp_w }
     }
     let _ = std.u64.black_box(acc)
-    // Slot 0 plus `width` detached carriers, the bounded hog loan if OS descheduling crosses the
-    // 2 ms quantum, and +1 margin for a single transient transition.
+    // Slot 0 plus `width` detached carriers, the bounded hog loan if a job burns past the
+    // CPU-time hog threshold while work waits, and +1 margin for a single transient transition.
     let hog_cap = std.num.max(1, width / 2)
     if peak_sp > width + hog_cap + 2 { return 12 }
     0i32
