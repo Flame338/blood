@@ -1811,9 +1811,18 @@ priv fn gss_run(
     let have_seed = true
     loop {
         let version: u32 = 0
+        let halted_steps: u32 = 0
         while version < p.gss.heads.len().to_u32() {
+            if halted_steps >= MAX_ZERO_WIDTH_STEPS {
+                if p.gss.heads[version.to_u64()].status == STATUS_ACTIVE {
+                    gss_pause(mut p.gss, version, NODE_NONE)
+                }
+                version += 1
+                continue
+            }
             let allow_reuse = use_reuse && p.gss.heads.len() == 1
             let zero_steps: u32 = 0
+            let max_zero_run: u32 = 0
             while p.gss.heads[version.to_u64()].status == STATUS_ACTIVE {
                 let pos_before = p.gss.nodes[p.gss.heads[version.to_u64()].node.to_u64()].pos
                 if have_seed && version == 0 {
@@ -1832,15 +1841,24 @@ priv fn gss_run(
                     last_position = pos_after
                     break
                 }
-                if pos_after == pos_before {
+                if pos_after <= pos_before {
                     zero_steps += 1
                     if zero_steps >= MAX_ZERO_WIDTH_STEPS {
                         gss_pause(mut p.gss, version, NODE_NONE)
                         break
                     }
                 } else {
+                    max_zero_run = std.num.max(max_zero_run, zero_steps)
                     zero_steps = 0
                 }
+            }
+            // gss_do_reduce widens its version cap by gss_halted_count, so a fork-then-halt cycle
+            // would otherwise append versions forever while resetting zero_steps. Charge the
+            // longest zero-width run (not the sum across real byte advances) so partial advances
+            // below last_position stay bounded without truncating valid multi-token reductions.
+            if p.gss.heads[version.to_u64()].status == STATUS_HALTED {
+                let run = std.num.max(max_zero_run, zero_steps)
+                halted_steps = halted_steps.saturating_add(run.saturating_add(1))
             }
             version += 1
         }
