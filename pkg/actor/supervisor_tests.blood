@@ -1,0 +1,330 @@
+/// Tests for `RestartTracker` (over `pkg/schedule`), pure OTP `Supervisor`, `Inbox.run_restarting`
+/// and `Inbox.run_supervised`, and live heterogeneous `Supervisor.Group`.
+namespace actor
+
+priv enum SupMsg {
+    Add(u64),
+    Get(Reply<(u64, u64)>),
+    Crash(str),
+    Done,
+}
+
+impl Message for SupMsg {
+    fn decline(move m: SupMsg) {
+        match move m {
+            .Add(_) | .Crash(_) | .Done => {}
+            .Get(r) => r.decline()
+        }
+    }
+}
+
+@derive(Copy)
+priv struct SupWorker {
+    priv total: u64,
+    priv restarts: u64,
+}
+
+impl Actor<SupMsg> for SupWorker {
+    fn handle(mut state: Self, move msg: SupMsg, mut context: Context<SupMsg>) -> Outcome {
+        match move msg {
+            .Add(n) => { state.total += n; .Continue }
+            .Get(r) => { let _ = r.send((state.total, context.restart_count())); .Continue }
+            .Crash(why) => .Fail(why)
+            .Done => .Stop
+        }
+    }
+
+    fn restarting(mut state: Self, _reason: ExitReason, mut _context: Context<SupMsg>) -> Outcome {
+        state.restarts += 1
+        .Continue
+    }
+
+    fn stopped(move _state: Self, _reason: ExitReason) {}
+}
+
+/// Second distinct actor type for heterogeneous `Supervisor.Group` testing.
+priv struct FlakyTag {
+    priv fail_on_start: bool,
+    priv starts: Shared<Atomic<u64>>,
+    priv stops: Shared<Atomic<u64>>,
+}
+
+impl Actor<str> for FlakyTag {
+    fn started(mut state: Self, mut _context: Context<str>) -> Outcome {
+        Shared.with(state.starts) { a => { let _ = a.fetch_add(1, .SeqCst) } }
+        if state.fail_on_start { .Fail("boot") } else { .Continue }
+    }
+
+    fn handle(mut _state: Self, move _msg: str, mut _context: Context<str>) -> Outcome { .Continue }
+
+    fn stopped(move state: Self, _reason: ExitReason) {
+        let FlakyTag { starts, stops, .. } = move state
+        Shared.with(stops) { a => { let _ = a.fetch_add(1, .SeqCst) } }
+        Shared.release_atomic(move starts)
+        Shared.release_atomic(move stops)
+    }
+}
+
+priv fn mk_id(n: u64) -> Id {
+    match Id.from_raw(n) {
+        .Some(id) => id
+        .None => next_global_id()
+    }
+}
+
+test "restart tracker enforces sliding window and pkg/schedule backoff" {
+    assert (try RestartTracker.new(2, std.time.millis(-1), .None)) is .Err
+    let t = RestartTracker.new(2, std.time.seconds(10), .None)?
+    assert t.record(1_000_000_000) == .Some(0)
+    assert t.record(5_000_000_000) == .Some(0)
+    assert t.in_window(5_000_000_000) == 2
+    // Past the 10s window of the first restart, a third restart is allowed.
+    assert t.record(12_000_000_000) == .Some(0)
+    assert t.total() == 3
+    // Still two inside (5s, 12s] at t=13s -> exhausted.
+    assert t.record(13_000_000_000) is .None
+    assert t.is_exhausted()
+    t.reset(20_000_000_000)
+    assert !t.is_exhausted()
+    assert t.record(20_000_000_000) == .Some(0)
+
+    // Exponential capped backoff + `recurs` exhaustion via `pkg/schedule`.
+    let sched = schedule.exponential(1_000).capped(4_000)?.with_recurs(3)?
+    let tb = RestartTracker.new(10, std.time.seconds(60), .Some(move sched), 7)?
+    assert tb.record(0) == .Some(1_000)
+    assert tb.record(1_000) == .Some(2_000)
+    assert tb.record(3_000) == .Some(4_000)
+    assert tb.record(7_000) is .None
+    assert tb.is_exhausted()
+}
+
+test "supervisor plans OneForOne, OneForAll, RestForOne, restart modes, and escalation" {
+    // OneForAll with a Temporary sibling: stops in reverse, removes Temporary, starts rest forward.
+    let s_all = Supervisor.new(Supervisor.Config { strategy: .OneForAll, max_restarts: 3 })?
+    let c1 = s_all.insert_child("db", .Permanent)
+    let c2 = s_all.insert_child("cache", .Transient)
+    let c3 = s_all.insert_child("job", .Temporary)
+    let c4 = s_all.insert_child("api", .Permanent)
+    assert s_all.mark_started(c1, mk_id(10))
+    assert s_all.mark_started(c2, mk_id(20))
+    assert s_all.mark_started(c3, mk_id(30))
+    assert s_all.mark_started(c4, mk_id(40))
+
+    // Normal exit of Transient does not restart.
+    let d_norm = s_all.on_exit(mk_id(20), .Normal, 100)
+    assert d_norm.actions.len() == 0 && !d_norm.exhausted
+    assert s_all.mark_started(c2, mk_id(21))
+
+    // Stale exit of old actor 20 is ignored.
+    assert s_all.on_exit(mk_id(20), .Failed { message: "stale" }, 101).actions.len() == 0
+
+    // Crash of c2 triggers OneForAll: stop c4, stop c3 + remove c3, stop c1, then start c1, c2, c4.
+    let d_all = s_all.on_exit(mk_id(21), .Failed { message: "boom" }, 200)
+    assert !d_all.exhausted
+    assert d_all.actions == [
+        Supervisor.Action.Stop { child: c4, actor: mk_id(40), timeout: .Some(std.time.seconds(5)) },
+        Supervisor.Action.Stop { child: c3, actor: mk_id(30), timeout: .Some(std.time.seconds(5)) },
+        Supervisor.Action.Remove { child: c3 },
+        Supervisor.Action.Stop { child: c1, actor: mk_id(10), timeout: .Some(std.time.seconds(5)) },
+        Supervisor.Action.Start { child: c1, at_ns: 200, attempt: 1 },
+        Supervisor.Action.Start { child: c2, at_ns: 200, attempt: 1 },
+        Supervisor.Action.Start { child: c4, at_ns: 200, attempt: 1 },
+    ]
+    // Expected exit of stopped sibling 40 is ignored (no restart storm).
+    assert s_all.on_exit(mk_id(40), .Shutdown, 201).actions.len() == 0
+    assert s_all.len() == 3
+
+    // RestForOne leaves earlier sibling untouched.
+    let s_rest = Supervisor.new(Supervisor.Config { strategy: .RestForOne, max_restarts: 1 })?
+    let r1 = s_rest.insert_child("first", .Permanent)
+    let r2 = s_rest.insert_child("second", .Permanent)
+    let r3 = s_rest.insert_child("third", .Permanent)
+    assert s_rest.mark_started(r1, mk_id(1))
+    assert s_rest.mark_started(r2, mk_id(2))
+    assert s_rest.mark_started(r3, mk_id(3))
+    let d_rest = s_rest.on_exit(mk_id(2), .Failed { message: "x" }, 0)
+    assert d_rest.actions == [
+        Supervisor.Action.Stop { child: r3, actor: mk_id(3), timeout: .Some(std.time.seconds(5)) },
+        Supervisor.Action.Start { child: r2, at_ns: 0, attempt: 1 },
+        Supervisor.Action.Start { child: r3, at_ns: 0, attempt: 1 },
+    ]
+    assert s_rest.child_actor(r1) == .Some(mk_id(1))
+    assert s_rest.mark_started(r2, mk_id(22))
+    assert s_rest.mark_started(r3, mk_id(33))
+    // Second crash exceeds max_restarts=1 -> stops remaining in reverse order and escalates.
+    let d_esc = s_rest.on_exit(mk_id(22), .Failed { message: "again" }, 10)
+    assert d_esc.exhausted
+    assert d_esc.actions == [
+        Supervisor.Action.Stop { child: r3, actor: mk_id(33), timeout: .Some(std.time.seconds(5)) },
+        Supervisor.Action.Stop { child: r1, actor: mk_id(1), timeout: .Some(std.time.seconds(5)) },
+        Supervisor.Action.Escalate { child: r2, reason: .Failed { message: "again" } },
+    ]
+}
+
+test "inbox supports Actix in-place run_restarting and OTP fresh-state run_supervised" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let (a1, ib1) = open<SupMsg>()?
+        defer ib1.close()
+        defer a1.release()
+        let exit1 = scope {
+            let t = fork {
+                (try ib1.run_restarting(
+                    SupWorker { total: 0, restarts: 0 },
+                    RestartPolicy { restart: .Transient, max_restarts: 2, window: std.time.seconds(5) },
+                )).unwrap_or(.Shutdown)
+            }
+            match move a1.tell(.Add(10)) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+            match move a1.tell(.Crash("oops")) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+            match move a1.tell(.Add(5)) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+            assert (try a1.ask<SupMsg, (u64, u64)>(std.time.seconds(5), { move r => .Get(move r) })) == .Ok((15u64, 1u64))
+            match move a1.tell(.Crash("two")) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+            match move a1.tell(.Crash("three")) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+            let r = (try a1.wait()).unwrap_or(.Shutdown)
+            let _ = t.join_ok()
+            r
+        }
+        assert exit1 == .Failed { message: "three" }
+
+        let (a2, ib2) = open<SupMsg>()?
+        defer ib2.close()
+        defer a2.release()
+        let exit2 = scope {
+            let t = fork {
+                let pol = RestartPolicy {
+                    restart: .Transient,
+                    max_restarts: 3,
+                    window: std.time.seconds(5),
+                    backoff: .Some(schedule.spaced(1_000_000)),
+                }
+                (try ib2.run_supervised(pol, { attempt => SupWorker { total: attempt * 100, restarts: 0 } })).unwrap_or(.Shutdown)
+            }
+            match move a2.tell(.Add(7)) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+            assert (try a2.ask<SupMsg, (u64, u64)>(std.time.seconds(5), { move r => .Get(move r) })) == .Ok((7u64, 0u64))
+            match move a2.tell(.Crash("reset")) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+            assert (try a2.ask<SupMsg, (u64, u64)>(std.time.seconds(5), { move r => .Get(move r) })) == .Ok((100u64, 1u64))
+            match move a2.tell(.Done) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+            let r = (try a2.wait()).unwrap_or(.Shutdown)
+            let _ = t.join_ok()
+            r
+        }
+        assert exit2 == .Normal
+    }
+}
+
+test "supervisor group supervises heterogeneous actor pools with RestForOne" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let pool_a = Pool.new<FlakyTag, str>(Pool.Config { workers: 2, shards: 2 })?
+        defer pool_a.release()
+        let pool_b = Pool.new<SupWorker, SupMsg>(Pool.Config { workers: 2, shards: 2 })?
+        defer pool_b.release()
+        let a_starts = Shared.new_atomic<u64>(0); defer Shared.release_atomic(move a_starts)
+        let a_stops = Shared.new_atomic<u64>(0); defer Shared.release_atomic(move a_stops)
+        let b_starts = Shared.new_atomic<u64>(0); defer Shared.release_atomic(move b_starts)
+        let (handle, group) = Supervisor.Group.open(Supervisor.Config {
+            strategy: .RestForOne,
+            max_restarts: 3,
+            window: std.time.seconds(5),
+        })?
+        defer group.close()
+        defer handle.release()
+        let ca = group.insert_child("flaky-str", .Permanent, .Some(std.time.seconds(2)))?
+        let cb = group.insert_child("worker-num", .Permanent, .Some(std.time.seconds(2)))?
+        let ready = Shared.new(std.sync.WaitFlag.new())
+        defer Shared.release(move ready)
+        let sup_exit = scope {
+            let ta = fork { pool_a.run() }
+            let tb = fork { pool_b.run() }
+            let ts = fork {
+                group.run_with { cid, attempt =>
+                    if cid == ca {
+                        let st = FlakyTag {
+                            fail_on_start: attempt == 0,
+                            starts: a_starts.share(),
+                            stops: a_stops.share(),
+                        }
+                        match move pool_a.spawn(move st) {
+                            .Ok(addr) => {
+                                let cell = addr.cell()
+                                addr.release()
+                                .Ok(move cell)
+                            }
+                            .Err(e) => { Actor.stopped(move e.state, .Shutdown); .Err("closed") }
+                        }
+                    } else {
+                        let _ = cb
+                        let n = Shared.with(b_starts) { a => a.fetch_add(1, .SeqCst) } + 1
+                        if n >= 2 { Shared.with(ready) { f => f.notify_all() } }
+                        match move pool_b.spawn(SupWorker { total: attempt, restarts: 0 }) {
+                            .Ok(addr) => {
+                                let cell = addr.cell()
+                                addr.release()
+                                .Ok(move cell)
+                            }
+                            .Err(e) => { Actor.stopped(move e.state, .Shutdown); .Err("closed") }
+                        }
+                    }
+                }
+            }
+            assert (Shared.with(ready) { f => f.wait_timeout(5_000_000_000) })
+            handle.shutdown()
+            let r = ts.join_ok()
+            pool_a.shutdown()
+            pool_b.shutdown()
+            ta.join_ok()
+            tb.join_ok()
+            r
+        }
+        assert sup_exit == .Shutdown
+        assert (Shared.with(a_starts) { a => a.load(.SeqCst) }) >= 2
+        assert (Shared.with(b_starts) { a => a.load(.SeqCst) }) >= 2
+    }
+}
+
+test "supervisor group returns Failed on exhaustion and Normal on stop_when_empty" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let pool = Pool.new<FlakyTag, str>(Pool.Config { workers: 2, shards: 2 })?
+        defer pool.release()
+        let starts = Shared.new_atomic<u64>(0); defer Shared.release_atomic(move starts)
+        let stops = Shared.new_atomic<u64>(0); defer Shared.release_atomic(move stops)
+
+        let (h_ex, g_ex) = Supervisor.Group.open(Supervisor.Config {
+            strategy: .OneForOne,
+            max_restarts: 1,
+            window: std.time.seconds(5),
+        })?
+        defer g_ex.close()
+        defer h_ex.release()
+        let _ = g_ex.insert_child("always-fails", .Permanent)?
+
+        let (h_emp, g_emp) = Supervisor.Group.open(Supervisor.Config {
+            strategy: .OneForOne,
+            max_restarts: 1,
+            stop_when_empty: true,
+        })?
+        defer g_emp.close()
+        defer h_emp.release()
+        let _ = g_emp.insert_child("one-shot", .Temporary)?
+
+        scope {
+            let tp = fork { pool.run() }
+            let ex_reason = g_ex.run_with { _cid, _attempt =>
+                match move pool.spawn(FlakyTag { fail_on_start: true, starts: starts.share(), stops: stops.share() }) {
+                    .Ok(a) => { let c = a.cell(); a.release(); .Ok(move c) }
+                    .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); .Err("closed") }
+                }
+            }
+            assert ex_reason is .Failed
+            assert (Shared.with(starts) { a => a.load(.SeqCst) }) == 2
+
+            let emp_reason = g_emp.run_with { _cid, _attempt =>
+                match move pool.spawn(FlakyTag { fail_on_start: true, starts: starts.share(), stops: stops.share() }) {
+                    .Ok(a) => { let c = a.cell(); a.release(); .Ok(move c) }
+                    .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); .Err("closed") }
+                }
+            }
+            assert emp_reason == .Normal
+            pool.shutdown()
+            tp.join_ok()
+        }
+    }
+}
