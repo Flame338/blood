@@ -426,9 +426,36 @@ pub fn apply_selected_child_env(mut cmd: std.sys.Command, guard: GuardMode, sani
     cmd.env = .Some(fuzz_child_env(inherited, guard, sanitizer))
 }
 
-priv fn observed_failure_cmd(mut out: TestObservation, t: SelectedTest, seed: u64, guard: GuardMode, sanitizer: compiler.Sanitizer) -> str {
-    let name = sim_shell_arg(t.name)
-    let args = if t.abi.kind is .Single { name } else { out.seed = .Some(seed); "$name --seeds $seed:1" }
+/// Format a test display name as a `blood test` rerun target. Path-like names
+/// (such as `GET /` or `foo.blood`) and flag-like names (leading `-`, except
+/// bare `-`) are routed through `--exact -k` so they are not parsed as paths
+/// or CLI flags; `--trace` callers keep `sim_shell_arg` because `--trace`
+/// rejects `-k`.
+priv fn rerun_target_arg(name: str) -> str {
+    let quoted = sim_shell_arg(name)
+    if name.starts_with("-") && name != "-" { return "--exact -k=$quoted" }
+    let path_like = name == "." || name == ".."
+        || name.contains("/") || name.contains("\\")
+        || blood.drive_core.path_is_abs(name)
+        || blood.host.has_blood_source_ext(name)
+    if path_like { "--exact -k $quoted" } else { quoted }
+}
+
+priv fn observed_failure_cmd(
+    mut out: TestObservation,
+    t: SelectedTest,
+    seed: u64,
+    guard: GuardMode,
+    sanitizer: compiler.Sanitizer,
+    trace: bool = false,
+) -> str {
+    let name = if trace { sim_shell_arg(t.name) } else { rerun_target_arg(t.name) }
+    let args = if t.abi.kind is .Single {
+        name
+    } else {
+        out.seed = .Some(seed)
+        "$name --seeds $seed:1"
+    }
     selected_rerun_cmd(args, out.engine, guard, sanitizer)
 }
 
@@ -920,7 +947,7 @@ priv fn is_prop_slot_error(res: blood.drive_core.TestOutcome) -> bool {
 }
 
 priv fn native_prop_campaign_rerun(t: SelectedTest, p: TestPolicy, engine: TestEngine, guard: GuardMode, sanitizer: compiler.Sanitizer) -> str {
-    let name = sim_shell_arg(t.name)
+    let name = rerun_target_arg(t.name)
     let args = match p.source {
         .Seeds(span) => "$name --seeds ${span.start}:${span.count}"
         .Default => if t.prop is .Some(_) && p.prop_trials is .Some(n) { "$name --trials $n" } else { name }
@@ -931,7 +958,8 @@ priv fn native_prop_campaign_rerun(t: SelectedTest, p: TestPolicy, engine: TestE
 
 priv fn finish_native_prop_zero_probe(mut out: TestObservation, t: SelectedTest, guard: GuardMode, sanitizer: compiler.Sanitizer) {
     out.seed = .None
-    let cmd = selected_rerun_cmd("${sim_shell_arg(t.name)} --trials 1", out.engine, guard, sanitizer)
+    let args = "${rerun_target_arg(t.name)} --trials 1"
+    let cmd = selected_rerun_cmd(args, out.engine, guard, sanitizer)
     out.rerun = if out.stop is .Timeout { format_timeout_rerun_flag(cmd, t.name, t.limit_ms) } else { cmd }
 }
 
@@ -1221,7 +1249,8 @@ priv fn bisect_native_range(
                     out.seed = .Some(fail_start)
                     let last = fail_start + (fail_count - 1)
                     out.detail = "batched seed range [${fail_start}..=${last}] failed (${first_detail}) but isolated rerun of seed ${lo} skipped (non-deterministic or cross-seed state)"
-                    out.rerun = selected_rerun_cmd("${sim_shell_arg(t.name)} --seeds ${fail_start}:${fail_count}", out.engine, guard, sanitizer)
+                    let args = "${rerun_target_arg(t.name)} --seeds ${fail_start}:${fail_count}"
+                    out.rerun = selected_rerun_cmd(args, out.engine, guard, sanitizer)
                     return true
                 }
                 observe_child(mut out, t, lo, res, row, p.output, guard, sanitizer)
@@ -1283,7 +1312,8 @@ priv fn bisect_native_range(
         out.seed = .Some(fail_start)
         let last = fail_start + (fail_count - 1)
         out.detail = "batched seed range [${fail_start}..=${last}] failed (${first_detail}) but smaller/isolated reruns all passed (non-deterministic or cross-seed state)"
-        out.rerun = selected_rerun_cmd("${sim_shell_arg(t.name)} --seeds ${fail_start}:${fail_count}", out.engine, guard, sanitizer)
+        let args = "${rerun_target_arg(t.name)} --seeds ${fail_start}:${fail_count}"
+        out.rerun = selected_rerun_cmd(args, out.engine, guard, sanitizer)
         return true
     }
     false
@@ -1783,7 +1813,13 @@ priv fn observe_failure(
         let replay = if out.reduced != "" { sim_shell_arg(out.reduced) } else { sim_shell_arg(out.original) }
         out.rerun = "blood test --replay $replay --engine vm"
     }
-    if p.trace { out.rerun.push(" --trace") }
+    if p.trace {
+        if t.abi.kind is .Single {
+            out.rerun = "blood test ${sim_shell_arg(t.name)} --engine vm --trace"
+        } else {
+            out.rerun.push(" --trace")
+        }
+    }
     shrunk_cap
 }
 
@@ -1849,12 +1885,14 @@ fn vm_timeout(mut out: TestObservation, t: SelectedTest, p: TestPolicy, seed: u6
         if p.trace {
             out.rerun = format_timeout_rerun_scoped("blood test ${sim_shell_arg(t.name)} --engine vm --trace", t.name, t.limit_ms)
         } else {
-            let cmd = "blood test ${sim_shell_arg(t.name)} --trials 1 --engine vm"
+            let cmd = "blood test ${rerun_target_arg(t.name)} --trials 1 --engine vm"
             out.rerun = format_timeout_rerun_flag(cmd, t.name, t.limit_ms)
         }
         return
     }
-    let base = observed_failure_cmd(mut out, t, seed, GuardMode.Off, compiler.Sanitizer.None)
+    let base = observed_failure_cmd(
+        mut out, t, seed, GuardMode.Off, compiler.Sanitizer.None, p.trace,
+    )
     let tf = if p.trace { " --trace" } else { "" }
     match p.source {
         .Replay(w) => {
@@ -1862,7 +1900,9 @@ fn vm_timeout(mut out: TestObservation, t: SelectedTest, p: TestPolicy, seed: u6
             out.rerun = format_timeout_rerun_scoped("blood test --replay ${sim_shell_arg(out.original)} --engine vm$tf", t.name, t.limit_ms)
         }
         .Search(_) => {
-            out.rerun = format_timeout_rerun_scoped("blood test ${sim_shell_arg(t.name)} --fuzz ${out.ran} --engine vm$tf", t.name, t.limit_ms)
+            let target = if p.trace { sim_shell_arg(t.name) } else { rerun_target_arg(t.name) }
+            let cmd = "blood test $target --fuzz ${out.ran} --engine vm$tf"
+            out.rerun = format_timeout_rerun_scoped(cmd, t.name, t.limit_ms)
         }
         _ => {
             let cmd = "$base$tf"
@@ -2003,7 +2043,7 @@ priv fn observe_vm_cases_raw(
             if cutover {
                 out.stop = .Gap; out.seed = .Some(seed)
                 out.detail = "VM wall-clock cutover (${case_ms} ms)"
-                out.rerun = "blood test ${sim_shell_arg(t.name)} --engine native"
+                out.rerun = "blood test ${rerun_target_arg(t.name)} --engine native"
                 return VmObserveOut { captured: .None }
             }
             vm_timeout(mut out, t, p, seed, prop_default && i == 0u64)
@@ -2085,7 +2125,7 @@ priv fn observe_vm_cases_raw(
         if !exact && end is .Failed | .Errored {
             out.stop = .Failed; out.stop_note = TestStopNote.UnconfirmedGuided; out.seed = .Some(seed)
             out.detail = "guided case failed; strict tape could not be confirmed"
-            out.rerun = "blood test ${sim_shell_arg(t.name)} --fuzz ${out.ran} --engine vm"
+            out.rerun = "blood test ${rerun_target_arg(t.name)} --fuzz ${out.ran} --engine vm"
             if p.output { push_vm_stderr(mut out, fail_stderr) }
             return VmObserveOut { captured: attach, fail_stderr }
         }

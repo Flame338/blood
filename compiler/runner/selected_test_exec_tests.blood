@@ -1183,6 +1183,54 @@ test "rerun builders emit orthogonal --release and --guard flags instead of remo
     assert !a_fail.rerun.contains("--engine release")
 }
 
+test "rerun builders pass path-like and flag-like test names via --exact -k" {
+    let base = pw_resolve(pw_link(.Pure, blood.query.TestCasePlan.single()), TestPolicy {})?
+    let cases: Vec<(str, str)> = [
+        ("GET /", "--exact -k 'GET /'"),
+        ("app.GET /users", "--exact -k 'app.GET /users'"),
+        ("a\\b", "--exact -k 'a\\b'"),
+        ("foo.blood", "--exact -k foo.blood"),
+        (".", "--exact -k ."),
+        ("..", "--exact -k .."),
+        ("GET /it's", "--exact -k ${sim_shell_arg("GET /it's")}"),
+        ("-slow", "--exact -k=${sim_shell_arg("-slow")}"),
+        ("-", sim_shell_arg("-")),
+        ("app.ok", "app.ok"),
+        ("app.with space", "'app.with space'"),
+    ]
+    for row in cases {
+        let (name, want) = row
+        let t = SelectedTest { name: name.clone(), ..base.clone() }
+        let obs = TestObservation { engine: .Native, stop: .Failed, ran: 1u64 }
+        observed_failure(mut obs, t, 0u64, .Off, compiler.Sanitizer.None)
+        assert obs.rerun == "blood test $want --engine native"
+    }
+
+    let seeded_base = pw_resolve(
+        pw_link(.Pure, blood.query.TestCasePlan.seeded([], false)),
+        TestPolicy {},
+    )?
+    let seeded = SelectedTest { name: "GET /", limit_ms: 5000u64, ..seeded_base }
+    let s_obs = TestObservation { engine: .Native, stop: .Failed, ran: 1u64 }
+    observed_failure(mut s_obs, seeded, 7u64, .Off, compiler.Sanitizer.None)
+    assert s_obs.rerun == "blood test --exact -k 'GET /' --seeds 7:1 --engine native"
+    let camp = native_prop_campaign_rerun(
+        seeded, TestPolicy {}, .Native, .Off, compiler.Sanitizer.None,
+    )
+    assert camp == "blood test --exact -k 'GET /' --engine native"
+
+    let zp = TestObservation { engine: .Vm, stop: .Complete, ran: 1u64 }
+    vm_timeout(mut zp, seeded, TestPolicy { engine: .Vm }, 0u64, true)
+    assert zp.rerun == "blood test --exact -k 'GET /' --trials 1 --engine vm --timeout='GET /=10'"
+
+    // `--trace` forbids `-k` and requires a positional target, so traced reruns stay positional.
+    let traced_t = SelectedTest { name: "app.GET /users", limit_ms: 5000u64, ..base }
+    let tr = TestObservation { engine: .Vm, stop: .Complete, ran: 1u64 }
+    vm_timeout(mut tr, traced_t, TestPolicy { engine: .Vm, trace: true }, 0u64)
+    let want_tr = "blood test 'app.GET /users' --engine vm --trace --timeout='app.GET /users=10'"
+    assert tr.rerun == want_tr
+}
+
 test "b2834: resolved policy guard and sanitizer reach rerun commands when test overrides are absent" {
     let single = pw_resolve(pw_link(.Pure, blood.query.TestCasePlan.single()), TestPolicy { engine: .Native })?
     let seeded = pw_resolve(pw_link(.Pure, blood.query.TestCasePlan.seeded([], false)), TestPolicy { engine: .Native })?
