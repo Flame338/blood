@@ -42,7 +42,7 @@ The `v0.0.26` snapshot matches the syntax below.
 | `for i in 0..n`, `1..=n`; guard `x if ...` | typed binder / range pat |
 | `xs.filter { x => x.ok }`, `A -> B`, `ensures { r => r > 0 }` | `\|x\|`, `\|A\| -> B` |
 
-Closures (`v0.0.17`+): `retry() { ... }` (0-arg); parens in `if`/`while`/`match`/`for` headers ([language.md](references/language.md#closures)). `@prelude`: `Vec`, `Box`, `Option`, `Map`, `Ordering`, `NotFound`. `match` works on `str` (with `|`). Idioms: `std.mem.take`/`replace`, `Vec.replace`/`take`, `defer`/`errdefer`, `@ptr`, `std.bytes.validate_utf8`, `to_str()` owns, `r"..."`/`"""`, `@overflow(wrap)` (wrap only), `@budget(max_heap_allocs: 0)` on test wrappers, `.clear()` reuse. No trailing `;`.
+Closures (`v0.0.17`+): `retry() { ... }` (0-arg); parens in `if`/`while`/`match`/`for` headers ([language.md](references/language.md#closures)). `@prelude`: `Vec`, `Box`, `Option`, `Map`, `Ordering`, `NotFound`. `match` works on `str` (with `|`). Idioms: `std.mem.take`/`replace`, `Vec.replace`/`take`, `defer`/`errdefer`, `@ptr`, `std.bytes.validate_utf8`, `to_str()` owns, `r"..."`/`"""`, `tag"..."` (`@interpolator`), `@overflow(wrap)` (wrap only), `@budget(max_heap_allocs: 0)` on test wrappers, `.clear()` reuse. No trailing `;`.
 
 ## Everyday `std` signatures
 
