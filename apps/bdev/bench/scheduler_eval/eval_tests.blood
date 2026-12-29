@@ -1,11 +1,19 @@
 /// Unit and offline integration tests for `blood-dev bench-scheduler-eval`.
 namespace bdev
 
-priv fn scheduler_eval_empty_env() -> SchedulerEvalEnvInputs {
+priv fn scheduler_eval_env_with_store(std_store: Option<str>) -> SchedulerEvalEnvInputs {
+    let blood_std_store: Option<std.bytes.Bytes> = match std_store {
+        .Some(s) => .Some(iu_raw(std.bytes.of_str(s))),
+        .None => .None,
+    }
     SchedulerEvalEnvInputs {
         cpu_quota: .None, tasks_max: .None, allowed_cpus: .None,
-        blood: .None, blood_wrap: .None, blood_db: .None, blood_std_store: .None,
+        blood: .None, blood_wrap: .None, blood_db: .None, blood_std_store,
     }
+}
+
+priv fn scheduler_eval_empty_env() -> SchedulerEvalEnvInputs {
+    scheduler_eval_env_with_store(.None)
 }
 
 priv fn scheduler_eval_parse_strs(args: [str]) -> SchedulerEvalParsedCli fails { BenchDie } {
@@ -35,7 +43,7 @@ test "bench-scheduler-eval: CLI and lazy env parsing" {
     let .Run { config } = parsed else { assert false; return }
     assert config.repo_arg == .Some("/r") && config.cgroup && config.bin_dir_arg == .Some("/b")
     assert config.blood == .Some("/c") && config.blood_flag_set
-    assert config.blood_wrap == .Some("/w") && config.blood_wrap_flag_set && config.skip_build
+    assert config.blood_wrap_words == ["/w"] && config.skip_build
     assert config.cpu_quota == "200%" && config.tasks_max == "128" && config.allowed_cpus.is_none()
     assert config.trailing == ["--out", "/tmp/o.json", "--runs", "2"]
 
@@ -50,7 +58,7 @@ test "bench-scheduler-eval: CLI and lazy env parsing" {
     let .Run { config: c2 } = scheduler_eval_parse_args_bytes(ok_args.view_of(), bad_env)?
         else { assert false; return }
     assert c2.cpu_quota == "400%" && c2.tasks_max == "64" && c2.allowed_cpus == .Some("0-1")
-    assert c2.blood == .Some("/ok") && c2.blood_wrap == .Some("/wk")
+    assert c2.blood == .Some("/ok") && c2.blood_wrap_words == ["/wk"]
     assert c2.blood_db.is_none() && c2.blood_std_store == .Some("0")
 
     // Without the flag, non-UTF-8 or NUL env values fail with exit 2.
@@ -65,21 +73,28 @@ test "bench-scheduler-eval: CLI and lazy env parsing" {
     }
     assert (try scheduler_eval_parse_args_bytes([], bad_wrap)) is .Err(BenchDie { code: 2u8, .. })
 
-    // Wrapper splitting handles quotes/escapes and rejects empty or unclosed values.
-    assert scheduler_eval_split_wrap("/w --tag=1 'a b' \"c\\ d\"")? == ["/w", "--tag=1", "a b", "c d"]
-    for bad in ["", "   ", "''", "'unclosed", "\"unclosed", "/w \\"] {
-        assert (try scheduler_eval_split_wrap(bad)) is .Err(BenchDie { code: 2u8, .. })
+    // Shared command-line splitting covers both escape modes and multibyte UTF-8.
+    assert split_command_line_mode("/w --tag=1 'a b' \"c\\ d\" e\\ f LABEL=café", .Backslash)
+        == .Ok(["/w", "--tag=1", "a b", "c d", "e f", "LABEL=café"])
+    assert split_command_line_mode("\"\"", .Backslash) == .Ok([""])
+    assert split_command_line_mode("/w a\\b \"c\\\"d\" \"e\\f\"", .DoubleQuoteOnly)
+        == .Ok(["/w", "a\\b", "c\"d", "e\\f"])
+    for bad in ["", "   ", "'unclosed", "\"unclosed", "/w \\", "\"abc\\"] {
+        assert split_command_line_mode(bad, .Backslash) is .Err(_)
     }
-    assert (try scheduler_eval_parse_strs(["--blood-wrap", "'unclosed"])) is .Err(BenchDie { code: 2u8, .. })
+    for bad in ["", "   ", "''", "\"\"", "'unclosed", "/w \\"] {
+        assert (try scheduler_eval_parse_strs(["--blood-wrap", bad.clone()])) is .Err(BenchDie { code: 2u8, .. })
+    }
 }
 
 test "bench-scheduler-eval: rejects --print-bin-dir, bare operands, reserved trailing flags, and NUL" {
     for bad in ["--print-bin-dir", "run", "run-cgroup", "--out"] {
         assert (try scheduler_eval_parse_strs([bad.clone()])) is .Err(BenchDie { code: 2u8, .. })
     }
-    let reserved: [str; 10] = [
+    let reserved: [str; 12] = [
         "--bin-dir", "--bin-dir=/x", "--suite-dir", "--suite-dir=/x",
         "--blood", "--blood=/x", "--blood-wrap", "--blood-wrap=/x",
+        "--blood-wrap-arg", "--blood-wrap-arg=/x",
         "--skip-build", "--skip-build=1",
     ]
     for i in 0..reserved.len() {
@@ -124,16 +139,6 @@ test "bench-scheduler-eval: outside-repo check and SHA-256 stamp determinism" {
         )
         assert (try scheduler_eval_resolve_bin_dir(root, repo, folded)) is .Err(BenchDie { code: 2u8, .. })
 
-        // Reject an ancestor --bin-dir when the repository is named runner-src.
-        let work: str = std.path.join(root, "work")
-        std.sys.Fs.create_dir_mode(work, 0o700u32)?
-        let nested_repo: str = std.path.join(work, "runner-src")
-        scheduler_eval_make_repo_at(nested_repo)?
-        let sentinel: str = std.path.join(nested_repo, "keep.txt")
-        std.sys.Fs.write_atomic(sentinel, "keep\n")?
-        assert (try scheduler_eval_resolve_bin_dir(root, nested_repo, work)) is .Err(BenchDie { code: 2u8, .. })
-        assert std.sys.Fs.read_text(sentinel)? == "keep\n"
-
         if !std.os.windows() {
             let link_repo: str = std.path.join(root, "link-repo")
             std.sys.Fs.symlink(repo, link_repo)?
@@ -150,18 +155,18 @@ test "bench-scheduler-eval: outside-repo check and SHA-256 stamp determinism" {
         let suite: str = std.path.join(repo, std.path.join("bench", "scheduler-eval"))
         let fake_blood: str = std.path.join(root, "blood")
         std.sys.Fs.write_atomic(fake_blood, "v1")?
-        let (s1, k1) = scheduler_eval_load_sources_and_key(suite, fake_blood, .None, .None)?
-        let (_, k2) = scheduler_eval_load_sources_and_key(suite, fake_blood, .None, .None)?
+        let (s1, k1) = scheduler_eval_load_sources_and_key(suite, fake_blood, .None, [])?
+        let (_, k2) = scheduler_eval_load_sources_and_key(suite, fake_blood, .None, [])?
         assert s1.len() == 2u64 && k1 == k2 && k1.len() == 64u64
-        assert scheduler_eval_load_sources_and_key(suite, fake_blood, .Some("0"), .None)?.1 != k1
+        assert scheduler_eval_load_sources_and_key(suite, fake_blood, .Some("0"), [])?.1 != k1
         let rdir: str = std.path.join(suite, "runner")
         std.sys.Fs.write_atomic(std.path.join(rdir, "runner_tests.blood"), "test \"changed\" {}\n")?
-        assert scheduler_eval_load_sources_and_key(suite, fake_blood, .None, .None)?.1 == k1
+        assert scheduler_eval_load_sources_and_key(suite, fake_blood, .None, [])?.1 == k1
         std.sys.Fs.write_atomic(std.path.join(rdir, "main.blood"), "fn main() { 1 }\n")?
-        let k4: str = scheduler_eval_load_sources_and_key(suite, fake_blood, .None, .None)?.1
+        let k4: str = scheduler_eval_load_sources_and_key(suite, fake_blood, .None, [])?.1
         assert k4 != k1
         std.sys.Fs.write_atomic(fake_blood, "v2")?
-        assert scheduler_eval_load_sources_and_key(suite, fake_blood, .None, .None)?.1 != k4
+        assert scheduler_eval_load_sources_and_key(suite, fake_blood, .None, [])?.1 != k4
     }
 }
 
@@ -186,7 +191,7 @@ test "bench-scheduler-eval: offline build, reuse, --skip-build, and --cgroup" {
         let blood_sh: str = "#!/bin/sh\nset -eu\n[ \"$$LC_ALL\" = C ]\n[ -z \"$${CDPATH+x}\" ]\n[ \"$$BLOOD_CPU\" = native ]\n[ -n \"$$BLOOD_DB\" ]\n[ -f main.blood ]\n[ ! -f runner_tests.blood ]\nout=\nprev=\nfor a in \"$$@\"; do\n  if [ \"$$prev\" = -o ]; then out=$$a; fi\n  prev=$$a\ndone\nprintf 'build:%s\\n' \"$$*\" >> '$build_log'\ncat > \"$$out\" <<'EOF'\n#!/bin/sh\nset -eu\nprintf 'run:%s\\n' \"$$*\" >> '$run_log'\nfor a in \"$$@\"; do\n  if [ \"$$a\" = --build-only ]; then\n    rc=$$(cat '$rc_file')\n    exit \"$$rc\"\n  fi\ndone\nexit 0\nEOF\nchmod 755 \"$$out\"\n"
         bsqlite_write_exec(fake_blood, blood_sh)?
         let fake_wrap: str = std.path.join(tools_dir, "wrap")
-        bsqlite_write_exec(fake_wrap, "#!/bin/sh\nset -eu\nfor a in \"$$@\"; do printf '%s\\n' \"$$a\" >> '$wrap_log'; done\nprintf 'wrap\\n' >> '$build_log'\nwhile [ \"$$#\" -gt 0 ]; do\n  case \"$$1\" in --tag=*) shift ;; *) break ;; esac\ndone\nexec \"$$@\"\n")?
+        bsqlite_write_exec(fake_wrap, "#!/bin/sh\nset -eu\nfor a in \"$$@\"; do printf '%s\\n' \"$$a\" >> '$wrap_log'; done\nprintf 'wrap\\n' >> '$build_log'\nwhile [ \"$$#\" -gt 0 ]; do\n  case \"$$1\" in --tag=*|LABEL=*) shift ;; *) break ;; esac\ndone\nexec \"$$@\"\n")?
         let fake_sd: str = std.path.join(tools_dir, "systemd-run")
         bsqlite_write_exec(fake_sd, "#!/bin/sh\nset -eu\nprintf 'sd:%s\\n' \"$$*\" >> '$sd_log'\nwhile [ \"$$#\" -gt 0 ]; do\n  if [ \"$$1\" = -- ]; then shift; break; fi\n  shift\ndone\nexec \"$$@\"\n")?
 
@@ -236,7 +241,7 @@ test "bench-scheduler-eval: offline build, reuse, --skip-build, and --cgroup" {
             assert wrap_lines.len() >= 2u64 && wrap_lines[0u64] == "--tag=1" && wrap_lines[1u64] == fake_blood
             let r1: str = std.sys.Fs.read_text(run_log)?
             assert r1.contains("--bin-dir $bin_dir") && r1.contains("--blood $fake_blood")
-            assert r1.contains("--blood-wrap $wrap_spec") && r1.contains("--list")
+            assert r1.contains("--blood-wrap-arg $fake_wrap --blood-wrap-arg --tag=1") && r1.contains("--list")
 
             let .Run { config: reuse } = scheduler_eval_parse_strs([
                 "--repo", repo.clone(), "--bin-dir", bin_dir.clone(),
@@ -256,6 +261,27 @@ test "bench-scheduler-eval: offline build, reuse, --skip-build, and --cgroup" {
             scheduler_eval_execute_in(root, rebuild_bin, "/nonexistent", watch)?
             assert bench_lines(std.sys.Fs.read_text(build_log)?).len() == 4u64
 
+            // Replacing the wrapper executable at the same path triggers a rebuild.
+            bsqlite_write_exec(fake_wrap, "#!/bin/sh\nset -eu\nfor a in \"$$@\"; do printf '%s\\n' \"$$a\" >> '$wrap_log'; done\nprintf 'wrap-v2\\n' >> '$build_log'\nwhile [ \"$$#\" -gt 0 ]; do\n  case \"$$1\" in --tag=*|LABEL=*) shift ;; *) break ;; esac\ndone\nexec \"$$@\"\n")?
+            let .Run { config: rebuild_wrap } = scheduler_eval_parse_strs([
+                "--repo", repo.clone(), "--bin-dir", bin_dir.clone(),
+                "--blood", fake_blood.clone(), "--blood-wrap", wrap_spec.clone(),
+            ])? else { assert false; return }
+            scheduler_eval_execute_in(root, rebuild_wrap, "/nonexistent", watch)?
+            let b_wrap: str = std.sys.Fs.read_text(build_log)?
+            assert bench_lines(b_wrap).len() == 6u64 && b_wrap.contains("wrap-v2\n")
+
+            // Multibyte UTF-8 wrapper arguments are forwarded verbatim via --blood-wrap-arg.
+            let utf8_wrap: str = "$fake_wrap LABEL=café"
+            let .Run { config: run_utf8 } = scheduler_eval_parse_strs([
+                "--repo", repo.clone(), "--bin-dir", bin_dir.clone(),
+                "--blood", fake_blood.clone(), "--blood-wrap", utf8_wrap,
+            ])? else { assert false; return }
+            scheduler_eval_execute_in(root, run_utf8, "/nonexistent", watch)?
+            assert bench_lines(std.sys.Fs.read_text(build_log)?).len() == 8u64
+            assert std.sys.Fs.read_text(wrap_log)?.contains("LABEL=café\n")
+            assert std.sys.Fs.read_text(run_log)?.contains("--blood-wrap-arg $fake_wrap --blood-wrap-arg LABEL=café")
+
             // Changing BLOOD_STD_STORE from store A to store B triggers a rebuild.
             let store_a: str = std.path.join(root, "store-a")
             let store_b: str = std.path.join(root, "store-b")
@@ -266,34 +292,22 @@ test "bench-scheduler-eval: offline build, reuse, --skip-build, and --cgroup" {
             let store_args = bench_words_to_bytes([
                 "--repo", repo.clone(), "--bin-dir", bin_dir.clone(), "--blood", fake_blood.clone(),
             ])
-            let env_a = SchedulerEvalEnvInputs {
-                cpu_quota: .None, tasks_max: .None, allowed_cpus: .None,
-                blood: .None, blood_wrap: .None, blood_db: .None,
-                blood_std_store: .Some(iu_raw(std.bytes.of_str(store_a))),
-            }
+            let env_a = scheduler_eval_env_with_store(.Some(store_a.clone()))
             let .Run { config: run_a } = scheduler_eval_parse_args_bytes(store_args.view_of(), env_a)?
                 else { assert false; return }
             scheduler_eval_execute_in(root, run_a, "/nonexistent", watch)?
-            assert bench_lines(std.sys.Fs.read_text(build_log)?).len() == 5u64
-            let env_b = SchedulerEvalEnvInputs {
-                cpu_quota: .None, tasks_max: .None, allowed_cpus: .None,
-                blood: .None, blood_wrap: .None, blood_db: .None,
-                blood_std_store: .Some(iu_raw(std.bytes.of_str(store_b))),
-            }
+            assert bench_lines(std.sys.Fs.read_text(build_log)?).len() == 9u64
+            let env_b = scheduler_eval_env_with_store(.Some(store_b.clone()))
             let .Run { config: run_b } = scheduler_eval_parse_args_bytes(store_args.view_of(), env_b)?
                 else { assert false; return }
             scheduler_eval_execute_in(root, run_b, "/nonexistent", watch)?
-            assert bench_lines(std.sys.Fs.read_text(build_log)?).len() == 6u64
+            assert bench_lines(std.sys.Fs.read_text(build_log)?).len() == 10u64
 
             std.sys.Fs.write_atomic(std.path.join(repo, "bench/scheduler-eval/runner/main.blood"), "fn main() { 2 }\n")?
             let stale_args = bench_words_to_bytes([
                 "--repo", repo.clone(), "--bin-dir", bin_dir.clone(), "--blood", fake_blood.clone(), "--skip-build",
             ])
-            let env_b2 = SchedulerEvalEnvInputs {
-                cpu_quota: .None, tasks_max: .None, allowed_cpus: .None,
-                blood: .None, blood_wrap: .None, blood_db: .None,
-                blood_std_store: .Some(iu_raw(std.bytes.of_str(store_b))),
-            }
+            let env_b2 = scheduler_eval_env_with_store(.Some(store_b.clone()))
             let .Run { config: stale } = scheduler_eval_parse_args_bytes(stale_args.view_of(), env_b2)?
                 else { assert false; return }
             assert (try scheduler_eval_execute_in(root, stale, "/nonexistent", watch)) is .Err(BenchDie { code: 3u8, .. })

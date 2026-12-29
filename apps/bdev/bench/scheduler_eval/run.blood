@@ -11,15 +11,12 @@ priv const SCHEDULER_EVAL_MAX_SOURCE_BYTES: u64 = 16_777_216
 priv const SCHEDULER_EVAL_MAX_STAMP_BYTES: u64 = 1_048_576
 priv const SCHEDULER_EVAL_MAX_CONTROLLERS_BYTES: u64 = 4_096
 priv const SCHEDULER_EVAL_HASH_CHUNK_BYTES: u64 = 65_536
-priv const SCHEDULER_EVAL_RESERVED_FLAGS: [str; 5] = [
-    "--bin-dir", "--suite-dir", "--blood", "--blood-wrap", "--skip-build",
+priv const SCHEDULER_EVAL_RESERVED_FLAGS: [str; 6] = [
+    "--bin-dir", "--suite-dir", "--blood", "--blood-wrap", "--blood-wrap-arg", "--skip-build",
 ]
 
 @derive(Copy, std.Eq, std.Show)
 priv enum SchedulerEvalInvokeMode { Direct, BuildOnly, CgroupRun }
-
-@derive(Copy, std.Eq)
-priv enum SchedulerEvalQuote { None, Single, Double }
 
 @derive(cli.Command)
 @cli.Command(name: "blood-dev bench-scheduler-eval",
@@ -54,7 +51,7 @@ priv struct SchedulerEvalEnvInputs {
 priv struct SchedulerEvalConfig {
     priv repo_arg: Option<str>, priv cgroup: bool, priv bin_dir_arg: Option<str>,
     priv blood: Option<str>, priv blood_flag_set: bool,
-    priv blood_wrap: Option<str>, priv blood_wrap_flag_set: bool,
+    priv blood_wrap_words: Vec<str>,
     priv skip_build: bool, priv blood_db: Option<str>, priv blood_std_store: Option<str>,
     priv cpu_quota: str, priv tasks_max: str, priv allowed_cpus: Option<str>,
     priv trailing: Vec<str>,
@@ -67,8 +64,7 @@ priv struct SchedulerEvalSource { priv name: str, priv data: std.bytes.Bytes }
 
 priv struct SchedulerEvalPaths {
     priv call_dir: str, priv suite_dir: str, priv bin_dir: str,
-    priv blood_abs: str, priv wrap_argv: Vec<str>, priv wrap_raw: Option<str>,
-    priv std_store: Option<str>,
+    priv blood_abs: str, priv wrap_argv: Vec<str>, priv std_store: Option<str>,
 }
 
 priv fn scheduler_eval_is_reserved_arg(arg: str) -> bool {
@@ -77,49 +73,6 @@ priv fn scheduler_eval_is_reserved_arg(arg: str) -> bool {
         if arg == flag || arg.starts_with("$flag=") { return true }
     }
     false
-}
-
-/// Splits a wrapper command prefix with single quotes, double quotes, and backslash escapes.
-priv fn scheduler_eval_split_wrap(raw: str) -> Vec<str> fails { BenchDie } {
-    let out: Vec<str> = []
-    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
-    let has: bool = false
-    let quote: SchedulerEvalQuote = .None
-    let escaped: bool = false
-    for i in 0u64..raw.len() {
-        let b: u8 = raw.byte(i)
-        if escaped {
-            cur.push_byte(b); has = true; escaped = false
-        } else {
-            match quote {
-                .Single => if b == '\'' { quote = .None } else { cur.push_byte(b); has = true },
-                .Double => if b == '"' { quote = .None }
-                    else if b == '\\' { escaped = true }
-                    else { cur.push_byte(b); has = true },
-                .None => if b == '\\' { escaped = true }
-                    else if b == '\'' { quote = .Single; has = true }
-                    else if b == '"' { quote = .Double; has = true }
-                    else if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
-                        if has {
-                            let word: str = try { cur.to_str()? }
-                                catch { std.Malformed { .. } => fail bench_die("BLOOD_WRAP must be valid UTF-8") }
-                            out.push(word); cur.clear(); has = false
-                        }
-                    } else { cur.push_byte(b); has = true },
-            }
-        }
-    }
-    if escaped { fail bench_die("BLOOD_WRAP has a trailing backslash escape") }
-    if !(quote is .None) { fail bench_die("BLOOD_WRAP has an unclosed quote") }
-    if has {
-        let word: str = try { cur.to_str()? }
-            catch { std.Malformed { .. } => fail bench_die("BLOOD_WRAP must be valid UTF-8") }
-        out.push(word)
-    }
-    if out.is_empty() || out[0u64].is_empty() {
-        fail bench_die("BLOOD_WRAP must not be empty")
-    }
-    out
 }
 
 /// Parses raw OS-byte CLI arguments and environment inputs before any side effects.
@@ -140,10 +93,19 @@ priv fn scheduler_eval_parse_args_bytes(
     let blood_flag_set: bool = blood_flag.is_some()
     let blood: Option<str> = if blood_flag_set { blood_flag } else { iu_opt_env_path(env.blood, "BLOOD")? }
     let wrap_flag: Option<str> = bench_opt_utf8_path(raw.blood_wrap, "--blood-wrap")?
-    let blood_wrap_flag_set: bool = wrap_flag.is_some()
-    let blood_wrap: Option<str> = if blood_wrap_flag_set { wrap_flag }
+    let wrap_raw: Option<str> = if wrap_flag.is_some() { wrap_flag }
         else { iu_opt_env_path(env.blood_wrap, "BLOOD_WRAP")? }
-    if blood_wrap is .Some(w) { let _ = scheduler_eval_split_wrap(w)? }
+    let blood_wrap_words: Vec<str> = match wrap_raw {
+        .None => [],
+        .Some(w) => {
+            let words: Vec<str> = match split_command_line_mode(w, .Backslash) {
+                .Ok(ws) => ws,
+                .Err(msg) => fail bench_die("BLOOD_WRAP: $msg"),
+            }
+            if words[0u64].is_empty() { fail bench_die("BLOOD_WRAP must not be empty") }
+            words
+        },
+    }
     let blood_db: Option<str> = iu_opt_env_path(env.blood_db, "BLOOD_DB")?
     let blood_std_store: Option<str> = iu_opt_env_path(env.blood_std_store, "BLOOD_STD_STORE")?
     let (cpu_quota, tasks_max, allowed_cpus): (str, str, Option<str>) = if raw.cgroup {
@@ -167,8 +129,8 @@ priv fn scheduler_eval_parse_args_bytes(
         trailing.push(word)
     }
     .Run { config: SchedulerEvalConfig {
-        repo_arg, cgroup: raw.cgroup, bin_dir_arg, blood, blood_flag_set, blood_wrap,
-        blood_wrap_flag_set, skip_build: raw.skip_build, blood_db, blood_std_store,
+        repo_arg, cgroup: raw.cgroup, bin_dir_arg, blood, blood_flag_set, blood_wrap_words,
+        skip_build: raw.skip_build, blood_db, blood_std_store,
         cpu_quota, tasks_max, allowed_cpus, trailing,
     } }
 }
@@ -252,7 +214,7 @@ priv fn scheduler_eval_frame_std_store(mut framed: str, store_path: str, label: 
 /// Reads non-test `runner/*.blood` files sorted in byte order and computes a framed SHA-256
 /// build-input digest covering the compiler, standard-library store, wrapper, env, and sources.
 priv fn scheduler_eval_load_sources_and_key(
-    suite_dir: str, blood_abs: str, std_store: Option<str>, wrap_raw: Option<str>,
+    suite_dir: str, blood_abs: str, std_store: Option<str>, wrap_argv: [str],
 ) -> (Vec<SchedulerEvalSource>, str) needs { std.sys.Fs, std.sys.Env } fails { BenchDie } {
     let runner_dir: str = std.path.join(suite_dir, "runner")
     let listing: std.os.DirListing = try { std.sys.Fs.list_lossless(runner_dir)? }
@@ -286,12 +248,18 @@ priv fn scheduler_eval_load_sources_and_key(
             scheduler_eval_frame_std_store(mut framed, s, "BLOOD_STD_STORE")?
         },
     }
-    match wrap_raw {
-        .None => scheduler_eval_push_frame(mut framed, "wrap_mode", "unset"),
-        .Some(w) => {
-            scheduler_eval_push_frame(mut framed, "wrap_mode", "set")
-            scheduler_eval_push_frame(mut framed, "wrap", w)
-        },
+    if wrap_argv.is_empty() {
+        scheduler_eval_push_frame(mut framed, "wrap_mode", "unset")
+    } else {
+        let wrap_real: str = iu_resolve_or_die(wrap_argv[0u64], "cannot resolve BLOOD_WRAP")?
+        let wrap_sha: str = scheduler_eval_hash_file(wrap_real, "BLOOD_WRAP")?
+        scheduler_eval_push_frame(mut framed, "wrap_mode", "set")
+        scheduler_eval_push_frame(mut framed, "wrap_path", wrap_real)
+        scheduler_eval_push_frame(mut framed, "wrap_sha256", wrap_sha)
+        scheduler_eval_push_frame(mut framed, "wrap_argc", "${wrap_argv.len()}")
+        for i in 1u64..wrap_argv.len() {
+            scheduler_eval_push_frame(mut framed, "wrap_arg", wrap_argv[i])
+        }
     }
     let env_keys: Vec<str> = []
     let env_pairs: Vec<(str, str)> = std.sys.Env.vars()
@@ -363,7 +331,7 @@ priv fn scheduler_eval_ensure_runner(
     let (bin_dir, blood_abs): (str, str) = (paths.bin_dir.clone(), paths.blood_abs.clone())
     let (runner, stamp): (str, str) = (std.path.join(bin_dir, "se-runner"), std.path.join(bin_dir, "se-runner.stamp"))
     let (sources, want_inputs): (Vec<SchedulerEvalSource>, str) =
-        scheduler_eval_load_sources_and_key(paths.suite_dir, blood_abs, paths.std_store, paths.wrap_raw)?
+        scheduler_eval_load_sources_and_key(paths.suite_dir, blood_abs, paths.std_store, paths.wrap_argv.view_of())?
     if scheduler_eval_stamp_matches(runner, stamp, want_inputs)? { return runner }
     if config.skip_build {
         fail bench_die_code(3u8, "runner not built or stale at ${std.text.escape_term_hazards(runner)} (--skip-build)")
@@ -386,39 +354,27 @@ priv fn scheduler_eval_ensure_runner(
             (p, .Some(move td))
         },
     }
-    std.sys.Fs.remove(runner) ?? ()
-    std.sys.Fs.remove(stamp) ?? ()
+    let staged_runner: str = std.path.join(stage, "se-runner")
     let argv: Vec<str> = []
     for w in paths.wrap_argv { argv.push(w.clone()) }
-    for a in [blood_abs.clone(), "build", "--release", "bench.sched_runner.main", "-o", runner.clone()] {
+    for a in [blood_abs.clone(), "build", "--release", "bench.sched_runner.main", "-o", staged_runner.clone()] {
         argv.push(a.clone())
     }
     let ran: std.Result<u64, BenchDie> = try iu_run_watched(
         argv.view_of(), stage, scheduler_eval_build_env(db, paths.std_store), .Inherit, .Inherit, watch,
     )
     if move tmp_db is .Some(td) { std.r#test.TempDir.close_quiet(move td) }
-    let bad: Option<BenchDie> = match ran {
-        .Err(e) => .Some(e),
-        .Ok(rc) => if rc == 0u64 { .None } else { .Some(bench_die_code(iu_clamp_exit(rc), "")) },
+    match ran {
+        .Err(e) => fail e,
+        .Ok(rc) => if rc != 0u64 { fail bench_die_code(iu_clamp_exit(rc), "") },
     }
-    if bad is .Some(e) {
-        std.sys.Fs.remove(runner) ?? ()
-        std.sys.Fs.remove(stamp) ?? ()
-        fail e
-    }
-    if !scheduler_eval_is_regular_exec(runner) {
-        std.sys.Fs.remove(runner) ?? ()
-        std.sys.Fs.remove(stamp) ?? ()
+    if !scheduler_eval_is_regular_exec(staged_runner) {
         fail bench_die("built runner is missing or not a regular executable file")
     }
-    let bin_digest: str = match try scheduler_eval_hash_file(runner, "built runner") {
-        .Ok(h) => h,
-        .Err(e) => {
-            std.sys.Fs.remove(runner) ?? ()
-            std.sys.Fs.remove(stamp) ?? ()
-            fail e
-        },
-    }
+    let bin_digest: str = scheduler_eval_hash_file(staged_runner, "built runner")?
+    std.sys.Fs.remove(stamp) ?? ()
+    try { std.sys.Fs.rename(staged_runner, runner)? }
+        catch { std.sys.IoError { .. } => fail bench_die("cannot publish built runner") }
     let stamp_text: str = "inputs=$want_inputs\nbin=$bin_digest\n"
     try { std.sys.Fs.write_atomic(stamp, stamp_text)? }
         catch { std.sys.IoError { .. } => fail bench_die("cannot write runner stamp") }
@@ -427,14 +383,14 @@ priv fn scheduler_eval_ensure_runner(
 
 priv fn scheduler_eval_runner_argv(
     runner: str, suite_dir: str, bin_dir: str, config: SchedulerEvalConfig,
-    blood_fwd: Option<str>, wrap_fwd: Option<str>, mode: SchedulerEvalInvokeMode,
+    blood_fwd: Option<str>, wrap_argv: [str], mode: SchedulerEvalInvokeMode,
 ) -> Vec<str> {
     let argv: Vec<str> = [runner.clone(), "--suite-dir", suite_dir.clone()]
     if mode is .BuildOnly { argv.push("--build-only") }
     if mode is .CgroupRun || config.skip_build { argv.push("--skip-build") }
     argv.push("--bin-dir"); argv.push(bin_dir.clone())
     if blood_fwd is .Some(b) { argv.push("--blood"); argv.push(b.clone()) }
-    if wrap_fwd is .Some(w) { argv.push("--blood-wrap"); argv.push(w.clone()) }
+    for w in wrap_argv { argv.push("--blood-wrap-arg"); argv.push(w.clone()) }
     for a in config.trailing { argv.push(a.clone()) }
     argv
 }
@@ -468,15 +424,10 @@ priv fn scheduler_eval_execute_in(
     let raw_bin: str = config.bin_dir_arg.clone() ?? std.path.join(std.sys.temp_dir(), "scheduler-eval-bin")
     let bin_dir: str = scheduler_eval_resolve_bin_dir(call_dir, repo, raw_bin)?
     let blood_abs: str = iu_resolve_blood(call_dir, config.blood)?
-    let wrap_argv: Vec<str> = match config.blood_wrap {
-        .Some(w) => {
-            let words: Vec<str> = scheduler_eval_split_wrap(w)?
-            if !config.skip_build {
-                words[0u64] = scheduler_eval_resolve_tool(call_dir, words[0u64], "BLOOD_WRAP", 1u8)?
-            }
-            words
-        },
-        .None => [],
+    let wrap_argv: Vec<str> = config.blood_wrap_words.clone()
+    if !wrap_argv.is_empty() {
+        let missing_code: u8 = if config.skip_build { 3u8 } else { 1u8 }
+        wrap_argv[0u64] = scheduler_eval_resolve_tool(call_dir, wrap_argv[0u64], "BLOOD_WRAP", missing_code)?
     }
     let std_store: Option<str> = match config.blood_std_store {
         .None => .None,
@@ -488,25 +439,25 @@ priv fn scheduler_eval_execute_in(
     }
     let paths: SchedulerEvalPaths = SchedulerEvalPaths {
         call_dir: call_dir.clone(), suite_dir: suite_dir.clone(), bin_dir: bin_dir.clone(),
-        blood_abs: blood_abs.clone(), wrap_argv, wrap_raw: config.blood_wrap.clone(),
+        blood_abs: blood_abs.clone(), wrap_argv: wrap_argv.clone(),
         std_store: std_store.clone(),
     }
     let runner: str = scheduler_eval_ensure_runner(paths, config, watch)?
     let blood_fwd: Option<str> = if config.blood_flag_set { .Some(blood_abs.clone()) } else { .None }
-    let wrap_fwd: Option<str> = if config.blood_wrap_flag_set { config.blood_wrap.clone() } else { .None }
     let run_env: Vec<str> = match std_store {
         .Some(s) => env_with_overrides(["CDPATH"], ["LC_ALL", "BLOOD_STD_STORE"], ["C", s.clone()]),
         .None => iu_child_env(.Bench),
     }
     if !config.cgroup {
-        let argv: Vec<str> = scheduler_eval_runner_argv(runner, suite_dir, bin_dir, config, blood_fwd, wrap_fwd, .Direct)
+        let argv: Vec<str> =
+            scheduler_eval_runner_argv(runner, suite_dir, bin_dir, config, blood_fwd, wrap_argv.view_of(), .Direct)
         let rc: u64 = iu_run_watched_mode(argv.view_of(), "", run_env, .Inherit, .Inherit, watch, .Graceful)?
         if rc != 0u64 { fail bench_die_code(iu_clamp_exit(rc), "") }
         return
     }
     // A missing toolchain leaves its rows out (status 3); any other failure stops here.
     let build_argv: Vec<str> =
-        scheduler_eval_runner_argv(runner, suite_dir, bin_dir, config, blood_fwd, wrap_fwd, .BuildOnly)
+        scheduler_eval_runner_argv(runner, suite_dir, bin_dir, config, blood_fwd, wrap_argv.view_of(), .BuildOnly)
     let built: u64 = iu_run_watched_mode(build_argv.view_of(), "", run_env, .Inherit, .Inherit, watch, .Graceful)?
     if built != 0u64 && built != 3u64 { fail bench_die_code(iu_clamp_exit(built), "") }
     if !bench_is_file(runner) || !bench_is_exec(runner) {
@@ -541,7 +492,7 @@ priv fn scheduler_eval_execute_in(
     let wrote: u8 = write_stdout_or_err(banner, 0u8)
     if wrote != 0u8 { fail bench_die_code(wrote, "") }
     scope.push("--")
-    for a in scheduler_eval_runner_argv(runner, suite_dir, bin_dir, config, blood_fwd, wrap_fwd, .CgroupRun) {
+    for a in scheduler_eval_runner_argv(runner, suite_dir, bin_dir, config, blood_fwd, wrap_argv.view_of(), .CgroupRun) {
         scope.push(a.clone())
     }
     let rc: u64 = iu_run_watched_mode(scope.view_of(), "", run_env, .Inherit, .Inherit, watch, .Graceful)?
