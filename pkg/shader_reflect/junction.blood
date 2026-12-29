@@ -1,0 +1,661 @@
+/// Junction-style reflection adapters and the `overdrive.shaders.v1` JSON bundle reader.
+/// Compute and raster metadata are lowered to canonical bind entries and pipeline layouts.
+namespace shader_reflect
+
+// ---------------------------------------------------------------------------
+// Junction compute bindings
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, Copy)
+pub enum ComputeBindingKind { RoF32, RoU32, RoI32, RwF32, RwU32, RwI32, RoTex, RwTex }
+
+@derive(std.Eq)
+pub struct BufferBinding {
+    pub name: str = ""
+    pub slot: u32 = 0u32
+    pub is_u32: bool = false
+    pub is_i32: bool = false
+    pub is_atomic: bool = false
+}
+
+pub fn BufferBinding.kind(b: BufferBinding, is_rw: bool) -> ComputeBindingKind {
+    if is_rw {
+        if b.is_u32 { .RwU32 } else if b.is_i32 { .RwI32 } else { .RwF32 }
+    } else {
+        if b.is_u32 { .RoU32 } else if b.is_i32 { .RoI32 } else { .RoF32 }
+    }
+}
+
+@derive(std.Eq)
+pub struct ComputeTextureBinding {
+    pub name: str = ""
+    pub slot: u32 = 0u32
+    pub is_3d: bool = false
+    pub is_array: bool = false
+}
+
+@derive(std.Eq)
+pub struct RwTextureBinding {
+    pub name: str = ""
+    pub slot: u32 = 0u32
+    pub format: gpu.TextureFormat = .Rgba8Unorm
+    pub is_read: bool = false
+    pub is_3d: bool = false
+    pub is_array: bool = false
+}
+
+pub struct ReflectedCompute {
+    pub entry: str = "main"
+    pub workgroup: [u32; 3] = [1u32, 1u32, 1u32]
+    pub ro_buffers: Vec<BufferBinding> = []
+    pub rw_buffers: Vec<BufferBinding> = []
+    pub ro_textures: Vec<ComputeTextureBinding> = []
+    pub rw_textures: Vec<RwTextureBinding> = []
+    pub structs: Vec<StructDesc> = []
+    pub uses_subgroups: bool = false
+    pub push_constant_bytes: u32 = 0u32
+}
+
+@derive(std.Eq, Copy)
+pub enum ReflectError {
+    InvalidWorkgroup { x: u32, y: u32, z: u32 }
+    InvalidAtomicKind { slot: u32 }
+    SlotOutOfRange { slot: u32, max: u32 }
+    TooManyColorTargets { count: u32 }
+    DuplicateColorTarget { location: u32 }
+    ColorTargetLocationOutOfRange { location: u32 }
+    InvalidColorFormat { location: u32 }
+    InvalidDepthFormat
+    InvalidJson
+    InvalidSchema
+    EmptyShaderName { index: u32 }
+    DuplicateShaderName { index: u32 }
+    InvalidShaderStage { index: u32 }
+    EmptyComputeName { index: u32 }
+    DuplicateComputeName { index: u32 }
+    SharedBytesTooLarge { index: u32, bytes: u32 }
+    InvalidPixelFormat { index: u32 }
+    InvalidBufferKind { slot: u32 }
+    InvalidTextureShape { index: u32 }
+    InvalidThreadCount { count: u32 }
+    InvalidLayout
+}
+
+@derive(std.Eq, Copy)
+pub struct ColorTarget {
+    pub location: u32 = 0u32
+    pub format: gpu.TextureFormat = .Rgba8Unorm
+}
+
+@derive(std.Eq, Copy)
+pub enum VaryingKind { Float, Vec2, Vec3, Vec4, Uint }
+
+pub fn VaryingKind.lanes(k: VaryingKind) -> u32 {
+    match k {
+        .Float => 1u32
+        .Vec2 => 2u32
+        .Vec3 => 3u32
+        .Vec4 => 4u32
+        .Uint => 1u32
+    }
+}
+
+pub fn VaryingKind.is_integer(k: VaryingKind) -> bool {
+    match k {
+        .Uint => true
+        _ => false
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum InterpMode { Perspective, Flat, NoPerspective }
+
+@derive(std.Eq)
+pub struct Varying {
+    pub location: u32 = 0u32
+    pub name: str = ""
+    pub kind: VaryingKind = .Float
+    pub interp: InterpMode = .Perspective
+}
+
+pub struct ReflectedRaster {
+    pub vertex_entry: str = "vs_main"
+    pub fragment_entry: str = "fs_main"
+    pub vertex_bindings: Vec<BindingEntry> = []
+    pub fragment_bindings: Vec<BindingEntry> = []
+    pub vertex_outputs: Vec<Varying> = []
+    pub fragment_inputs: Vec<Varying> = []
+    pub color_targets: Vec<ColorTarget> = []
+    pub depth_output: Option<gpu.TextureFormat> = .None
+    pub push_constant_bytes: u32 = 0u32
+    pub structs: Vec<StructDesc> = []
+}
+
+pub fn validate_workgroup(wg: [u32; 3]) -> () fails { ReflectError } {
+    if wg[0] == 0u32 || wg[1] == 0u32 || wg[2] == 0u32 {
+        fail ReflectError.InvalidWorkgroup { x: wg[0], y: wg[1], z: wg[2] }
+    }
+    if wg[0] > 1024u32 || wg[1] > 1024u32 || wg[2] > 1024u32 {
+        fail ReflectError.InvalidWorkgroup { x: wg[0], y: wg[1], z: wg[2] }
+    }
+    let total = wg[0].to_u64() * wg[1].to_u64() * wg[2].to_u64()
+    if total > 1024u64 {
+        fail ReflectError.InvalidWorkgroup { x: wg[0], y: wg[1], z: wg[2] }
+    }
+}
+
+/// Documented name of the sampler synthesized by the compute adapter.
+pub const DEFAULT_SAMPLER_NAME: str = "pr_linear"
+pub const COMPUTE_RO_F32_MAX_SLOT: u32 = 6u32
+pub const COMPUTE_RO_U32_MAX_SLOT: u32 = 7u32
+pub const COMPUTE_RO_TEX_MAX_SLOT: u32 = 39u32
+pub const COMPUTE_RW_F32_MAX_SLOT: u32 = 7u32
+pub const COMPUTE_RW_U32_MAX_SLOT: u32 = 6u32
+pub const COMPUTE_RW_TEX_MAX_SLOT: u32 = 15u32
+
+priv fn slot_binding(base: u32, slot: u32, max_slot: u32) -> u32 fails { ReflectError } {
+    if slot > max_slot { fail ReflectError.SlotOutOfRange { slot, max: max_slot } }
+    if slot > 4294967295u32 - base { fail ReflectError.SlotOutOfRange { slot, max: max_slot } }
+    base + slot
+}
+
+priv fn validate_buffer_binding(b: BufferBinding) -> () fails { ReflectError } {
+    if b.is_u32 && b.is_i32 { fail ReflectError.InvalidBufferKind { slot: b.slot } }
+    if b.is_atomic && !b.is_u32 && !b.is_i32 {
+        fail ReflectError.InvalidBufferKind { slot: b.slot }
+    }
+}
+
+priv fn validate_compute_fields(c: ReflectedCompute) -> () fails { ReflectError } {
+    validate_workgroup(c.workgroup)?
+    for i in 0..c.ro_buffers.len() {
+        let b = c.ro_buffers[i]
+        validate_buffer_binding(b)?
+        if b.is_atomic { fail ReflectError.InvalidAtomicKind { slot: b.slot } }
+    }
+    for i in 0..c.rw_buffers.len() {
+        validate_buffer_binding(c.rw_buffers[i])?
+    }
+    for i in 0..c.ro_textures.len() {
+        let t = c.ro_textures[i]
+        if t.is_3d && t.is_array {
+            fail ReflectError.InvalidTextureShape { index: i.to_u32() }
+        }
+    }
+    for i in 0..c.rw_textures.len() {
+        let t = c.rw_textures[i]
+        if t.is_3d && t.is_array {
+            fail ReflectError.InvalidTextureShape { index: i.to_u32() }
+        }
+    }
+}
+
+priv fn validate_compute(c: ReflectedCompute) -> () fails { LayoutError, ReflectError } {
+    validate_compute_fields(c)?
+    for i in 0..c.structs.len() { c.structs[i].verify()? }
+}
+
+pub fn ReflectedCompute.validate(c: ReflectedCompute, options: LayoutOptions) -> () fails { LayoutError, ReflectError } {
+    let _ = c.to_pipeline_layout(options)?
+}
+
+/// Map junction's compute conventions to a canonical PipelineLayout:
+/// ro buffers at group 0 (bindings 1+slot f32 slots 0..6, 8+slot integer slots 0..7), ro textures
+/// at group 1 (slot 0..39), a sampler at group 2 binding 0 named DEFAULT_SAMPLER_NAME when ro
+/// textures exist, rw buffers/textures at group 3 (rw f32 slots 0..7 at 16+slot, rw integer slots
+/// 0..6 at 24+slot, rw textures slots 0..15 at 40+slot). Slots are range-checked with checked
+/// arithmetic. Atomic rw buffers carry a u32 or i32 element type and map to AtomicBufferU32 or
+/// AtomicBufferI32; is_atomic on ro buffers, and is_u32 together with is_i32, are rejected.
+/// Struct layouts are verified but are not encoded into the descriptor fingerprint.
+pub fn ReflectedCompute.to_pipeline_layout(c: ReflectedCompute, options: LayoutOptions) -> PipelineLayout fails { LayoutError, ReflectError } {
+    validate_compute(c)?
+    let entries: Vec<BindingEntry> = []
+    for i in 0..c.ro_buffers.len() {
+        let b = c.ro_buffers[i]
+        let bind = if b.is_u32 || b.is_i32 {
+            slot_binding(8u32, b.slot, COMPUTE_RO_U32_MAX_SLOT)?
+        } else {
+            slot_binding(1u32, b.slot, COMPUTE_RO_F32_MAX_SLOT)?
+        }
+        entries.push(BindingEntry {
+            group: 0u32,
+            binding: bind,
+            name: b.name.clone(),
+            kind: .StorageBufferRo,
+            stages: StageMask.compute(),
+            is_read: true,
+            is_write: false,
+        })
+    }
+    for i in 0..c.ro_textures.len() {
+        let t = c.ro_textures[i]
+        let bind = slot_binding(0u32, t.slot, COMPUTE_RO_TEX_MAX_SLOT)?
+        let kind: ResourceKind = if t.is_3d {
+            .SampledTexture3D
+        } else if t.is_array {
+            .SampledTexture2DArray
+        } else {
+            .SampledTexture2D
+        }
+        entries.push(BindingEntry {
+            group: 1u32,
+            binding: bind,
+            name: t.name.clone(),
+            kind,
+            stages: StageMask.compute(),
+            is_read: true,
+            is_write: false,
+        })
+    }
+    if c.ro_textures.len() > 0u64 {
+        entries.push(BindingEntry {
+            group: 2u32,
+            binding: 0u32,
+            name: DEFAULT_SAMPLER_NAME,
+            kind: .Sampler,
+            stages: StageMask.compute(),
+            is_read: true,
+            is_write: false,
+        })
+    }
+    for i in 0..c.rw_buffers.len() {
+        let b = c.rw_buffers[i]
+        let bind = if b.is_u32 || b.is_i32 {
+            slot_binding(24u32, b.slot, COMPUTE_RW_U32_MAX_SLOT)?
+        } else {
+            slot_binding(16u32, b.slot, COMPUTE_RW_F32_MAX_SLOT)?
+        }
+        let kind: ResourceKind = if b.is_atomic {
+            if b.is_i32 { .AtomicBufferI32 } else { .AtomicBufferU32 }
+        } else {
+            .StorageBufferRw
+        }
+        entries.push(BindingEntry {
+            group: 3u32,
+            binding: bind,
+            name: b.name.clone(),
+            kind,
+            stages: StageMask.compute(),
+            is_read: true,
+            is_write: true,
+        })
+    }
+    for i in 0..c.rw_textures.len() {
+        let t = c.rw_textures[i]
+        let bind = slot_binding(40u32, t.slot, COMPUTE_RW_TEX_MAX_SLOT)?
+        let kind: ResourceKind = if t.is_3d {
+            .StorageTexture3D
+        } else if t.is_array {
+            .StorageTexture2DArray
+        } else {
+            .StorageTexture2D
+        }
+        entries.push(BindingEntry {
+            group: 3u32,
+            binding: bind,
+            name: t.name.clone(),
+            kind,
+            stages: StageMask.compute(),
+            tex_format: .Some(t.format),
+            is_read: t.is_read,
+            is_write: true,
+        })
+    }
+    pipeline_layout_from_entries(entries, c.push_constant_bytes, options)?
+}
+
+pub fn ReflectedRaster.validate_targets(r: ReflectedRaster) -> () fails { ReflectError } {
+    if r.color_targets.len() > 8u64 {
+        fail ReflectError.TooManyColorTargets { count: r.color_targets.len().to_u32() }
+    }
+    for i in 0..r.color_targets.len() {
+        let t = r.color_targets[i]
+        if t.location >= 8u32 {
+            fail ReflectError.ColorTargetLocationOutOfRange { location: t.location }
+        }
+        if t.format.is_depth_stencil() {
+            fail ReflectError.InvalidColorFormat { location: t.location }
+        }
+        for j in (i + 1u64)..r.color_targets.len() {
+            if r.color_targets[j].location == t.location {
+                fail ReflectError.DuplicateColorTarget { location: t.location }
+            }
+        }
+    }
+    match r.depth_output {
+        .Some(f) => {
+            if !f.is_depth() { fail ReflectError.InvalidDepthFormat }
+        }
+        .None => {}
+    }
+}
+
+/// Validate structs, MRT/depth targets and the varying interface before merging bindings.
+/// Raster adapters emit sizeless BindingEntry values (min_binding_size and struct_stride stay
+/// at their zero defaults); callers supply those when they need runtime size checks.
+pub fn ReflectedRaster.to_pipeline_layout(r: ReflectedRaster, options: LayoutOptions) -> PipelineLayout fails { LayoutError, ReflectError, VaryingError } {
+    for i in 0..r.structs.len() { r.structs[i].verify()? }
+    r.validate_targets()?
+    check_varying_interface(r.vertex_outputs, r.fragment_inputs)?
+    merge_stage_layouts_with_push(r.vertex_bindings, r.fragment_bindings, r.push_constant_bytes, options)?
+}
+
+pub fn ReflectedRaster.validate(r: ReflectedRaster, options: LayoutOptions) -> () fails { LayoutError, ReflectError, VaryingError } {
+    let _ = r.to_pipeline_layout(options)?
+}
+
+// ---------------------------------------------------------------------------
+// Varying interface compatibility
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, Copy)
+pub enum VaryingError {
+    DuplicateLocation { location: u32 }
+    MissingInput { location: u32 }
+    MissingOutput { location: u32 }
+    TypeMismatch { location: u32, vs: VaryingKind, fs: VaryingKind }
+    InterpMismatch { location: u32, vs: InterpMode, fs: InterpMode }
+    InvalidInterpolation { location: u32, kind: VaryingKind, interp: InterpMode }
+}
+
+priv fn find_varying(vs: [Varying], location: u32) -> Option<Varying> {
+    for v in vs {
+        if v.location == location {
+            return .Some(Varying { location: v.location, name: v.name.clone(), kind: v.kind, interp: v.interp })
+        }
+    }
+    .None
+}
+
+pub fn check_varying_interface(vs_out: [Varying], fs_in: [Varying]) -> () fails { VaryingError } {
+    for i in 0..vs_out.len() {
+        for j in (i + 1u64)..vs_out.len() {
+            if vs_out[i].location == vs_out[j].location {
+                fail VaryingError.DuplicateLocation { location: vs_out[i].location }
+            }
+        }
+    }
+    for i in 0..fs_in.len() {
+        for j in (i + 1u64)..fs_in.len() {
+            if fs_in[i].location == fs_in[j].location {
+                fail VaryingError.DuplicateLocation { location: fs_in[i].location }
+            }
+        }
+    }
+    for v in vs_out {
+        if v.kind.is_integer() && v.interp != InterpMode.Flat {
+            fail VaryingError.InvalidInterpolation { location: v.location, kind: v.kind, interp: v.interp }
+        }
+        match find_varying(fs_in, v.location) {
+            .None => fail VaryingError.MissingInput { location: v.location }
+            .Some(f) => {
+                if f.kind != v.kind {
+                    fail VaryingError.TypeMismatch { location: v.location, vs: v.kind, fs: f.kind }
+                }
+                if f.kind.is_integer() && f.interp != InterpMode.Flat {
+                    fail VaryingError.InvalidInterpolation { location: f.location, kind: f.kind, interp: f.interp }
+                }
+                if f.interp != v.interp {
+                    fail VaryingError.InterpMismatch { location: v.location, vs: v.interp, fs: f.interp }
+                }
+            }
+        }
+    }
+    for f in fs_in {
+        if f.kind.is_integer() && f.interp != InterpMode.Flat {
+            fail VaryingError.InvalidInterpolation { location: f.location, kind: f.kind, interp: f.interp }
+        }
+    }
+    for f in fs_in {
+        match find_varying(vs_out, f.location) {
+            .None => fail VaryingError.MissingOutput { location: f.location }
+            .Some(_) => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// overdrive.shaders.v1 bundle schema
+// ---------------------------------------------------------------------------
+
+pub const JUNCTION_BUNDLE_SCHEMA: str = "overdrive.shaders.v1"
+
+pub const JUNCTION_MAX_SHARED_BYTES: u32 = 16384u32
+
+@derive(std.Json, std.Eq)
+pub struct JunctionBufferSpec {
+    pub name: str = ""
+    pub slot: u32 = 0u32
+    pub group: u32 = 0u32
+    pub binding: u32 = 0u32
+    pub metal_index: u32 = 0u32
+    pub is_u32: bool = false
+    pub is_i32: bool = false
+    pub is_atomic: bool = false
+}
+
+@derive(std.Json, std.Eq)
+pub struct JunctionTextureSpec {
+    pub name: str = ""
+    pub slot: u32 = 0u32
+    pub group: u32 = 0u32
+    pub binding: u32 = 0u32
+    pub metal_index: u32 = 0u32
+    pub is_3d: bool = false
+    pub is_array: bool = false
+}
+
+@derive(std.Json, std.Eq)
+pub struct JunctionRwTextureSpec {
+    pub name: str = ""
+    pub slot: u32 = 0u32
+    pub group: u32 = 0u32
+    pub binding: u32 = 0u32
+    pub metal_index: u32 = 0u32
+    pub format: str = "Rgba8Unorm"
+    pub is_read: bool = false
+    pub is_3d: bool = false
+    pub is_array: bool = false
+}
+
+@derive(std.Json, std.Eq)
+pub struct JunctionShaderSpec {
+    pub name: str = ""
+    pub entry: str = ""
+    pub stage: str = ""
+    pub source: str = ""
+    pub bindings: Vec<u32> = []
+    pub metal_buffer_base: u32 = 0u32
+    pub textures: Vec<u32> = []
+    pub discard: bool = false
+}
+
+@derive(std.Json, std.Eq)
+pub struct JunctionComputeSpec {
+    pub name: str = ""
+    pub entry: str = ""
+    pub compute: bool = true
+    pub view_data: bool = false
+    pub source: str = ""
+    pub threads: Vec<u32> = []
+    pub groups: Vec<u32> = []
+    pub ro_buffers: Vec<JunctionBufferSpec> = []
+    pub rw_buffers: Vec<JunctionBufferSpec> = []
+    pub ro_textures: Vec<JunctionTextureSpec> = []
+    pub rw_textures: Vec<JunctionRwTextureSpec> = []
+    pub shared_bytes: u32 = 0u32
+    pub has_atomics: bool = false
+    pub has_barriers: bool = false
+    pub push_constant_bytes: u32 = 0u32
+}
+
+@derive(std.Json, std.Eq)
+pub struct JunctionBundle {
+    pub schema: str = ""
+    pub shaders: Vec<JunctionShaderSpec> = []
+    pub compute: Vec<JunctionComputeSpec> = []
+}
+
+/// Map a pixel-format string from a shader bundle to its explicit GPU texel encoding.
+/// Matching is ASCII case-insensitive and accepts both GPU enum names and the compact
+/// RGBA/RG/R names used by junction shader metadata.
+pub fn parse_pixel_format(name: str) -> Option<gpu.TextureFormat> {
+    let lower = std.text.ascii_lower_str(name)
+    if lower == "r8unorm" { return .Some(.R8Unorm) }
+    if lower == "rg8uint" { return .Some(.Rg8Uint) }
+    if lower == "r16float" { return .Some(.R16Float) }
+    if lower == "rgba8unorm" { return .Some(.Rgba8Unorm) }
+    if lower == "rgba8unormsrgb" { return .Some(.Rgba8UnormSrgb) }
+    if lower == "bgra8unorm" { return .Some(.Bgra8Unorm) }
+    if lower == "bgra8unormsrgb" { return .Some(.Bgra8UnormSrgb) }
+    if lower == "rgba16float" { return .Some(.Rgba16Float) }
+    if lower == "rgba32float" { return .Some(.Rgba32Float) }
+    if lower == "depth32float" { return .Some(.Depth32Float) }
+    if lower == "rg8unorm" { return .Some(.Rg8Unorm) }
+    if lower == "r16uint" { return .Some(.R16Uint) }
+    if lower == "rg16float" { return .Some(.Rg16Float) }
+    if lower == "rgba16uint" { return .Some(.Rgba16Uint) }
+    if lower == "r32float" { return .Some(.R32Float) }
+    if lower == "r32uint" { return .Some(.R32Uint) }
+    if lower == "r32sint" { return .Some(.R32Sint) }
+    if lower == "rg32float" { return .Some(.Rg32Float) }
+    if lower == "rg32uint" { return .Some(.Rg32Uint) }
+    if lower == "rgba32uint" { return .Some(.Rgba32Uint) }
+    if lower == "rgb10a2unorm" { return .Some(.Rgb10A2Unorm) }
+    if lower == "rg11b10float" || lower == "r11g11b10float" { return .Some(.Rg11B10Float) }
+    if lower == "depth16unorm" { return .Some(.Depth16Unorm) }
+    if lower == "stencil8" { return .Some(.Stencil8) }
+    if lower == "depth32floatstencil8" { return .Some(.Depth32FloatStencil8) }
+    .None
+}
+
+priv fn is_valid_stage(stage: str) -> bool {
+    stage == "vertex" || stage == "fragment" || stage == "compute"
+}
+
+priv fn name_seen(seen: [str], lower: str) -> bool {
+    for s in seen {
+        if s == lower { return true }
+    }
+    false
+}
+
+/// Parse and validate an `overdrive.shaders.v1` bundle: schema identity, non-empty unique
+/// names, valid shader stages, compute shared-memory limit, workgroup shape, buffer element
+/// kinds, texture shapes and pixel-format strings.
+pub fn parse_junction_bundle(json: str) -> JunctionBundle fails { ReflectError } {
+    let bundle: JunctionBundle = try {
+        std.json.decode<JunctionBundle>(json)?
+    } catch {
+        std.json.Bad { .. } => fail ReflectError.InvalidJson
+    }
+    if bundle.schema != JUNCTION_BUNDLE_SCHEMA { fail ReflectError.InvalidSchema }
+    let names: Vec<str> = []
+    for i in 0..bundle.shaders.len() {
+        let spec = bundle.shaders[i]
+        if std.text.len(spec.name) == 0u64 {
+            fail ReflectError.EmptyShaderName { index: i.to_u32() }
+        }
+        let lower = std.text.ascii_lower_str(spec.name)
+        if name_seen(names, lower) {
+            fail ReflectError.DuplicateShaderName { index: i.to_u32() }
+        }
+        names.push(lower)
+        if !is_valid_stage(spec.stage) {
+            fail ReflectError.InvalidShaderStage { index: i.to_u32() }
+        }
+    }
+    for i in 0..bundle.compute.len() {
+        let spec = bundle.compute[i]
+        if std.text.len(spec.name) == 0u64 {
+            fail ReflectError.EmptyComputeName { index: i.to_u32() }
+        }
+        let lower = std.text.ascii_lower_str(spec.name)
+        if name_seen(names, lower) {
+            fail ReflectError.DuplicateComputeName { index: i.to_u32() }
+        }
+        names.push(lower)
+        if spec.shared_bytes > JUNCTION_MAX_SHARED_BYTES {
+            fail ReflectError.SharedBytesTooLarge { index: i.to_u32(), bytes: spec.shared_bytes }
+        }
+        let _ = spec.to_reflected()?
+    }
+    bundle
+}
+
+pub fn JunctionComputeSpec.to_reflected(spec: JunctionComputeSpec) -> ReflectedCompute fails { ReflectError } {
+    if spec.threads.len() != 3u64 {
+        fail ReflectError.InvalidThreadCount { count: spec.threads.len().to_u32() }
+    }
+    let workgroup: [u32; 3] = [spec.threads[0], spec.threads[1], spec.threads[2]]
+    let ro_buffers: Vec<BufferBinding> = []
+    for i in 0..spec.ro_buffers.len() {
+        let b = spec.ro_buffers[i]
+        ro_buffers.push(BufferBinding {
+            name: b.name.clone(),
+            slot: b.slot,
+            is_u32: b.is_u32,
+            is_i32: b.is_i32,
+            is_atomic: b.is_atomic,
+        })
+    }
+    let rw_buffers: Vec<BufferBinding> = []
+    for i in 0..spec.rw_buffers.len() {
+        let b = spec.rw_buffers[i]
+        rw_buffers.push(BufferBinding {
+            name: b.name.clone(),
+            slot: b.slot,
+            is_u32: b.is_u32,
+            is_i32: b.is_i32,
+            is_atomic: b.is_atomic,
+        })
+    }
+    let ro_textures: Vec<ComputeTextureBinding> = []
+    for i in 0..spec.ro_textures.len() {
+        let t = spec.ro_textures[i]
+        ro_textures.push(ComputeTextureBinding {
+            name: t.name.clone(),
+            slot: t.slot,
+            is_3d: t.is_3d,
+            is_array: t.is_array,
+        })
+    }
+    let rw_textures: Vec<RwTextureBinding> = []
+    for i in 0..spec.rw_textures.len() {
+        let t = spec.rw_textures[i]
+        let fmt = match parse_pixel_format(t.format) {
+            .Some(f) => f
+            .None => fail ReflectError.InvalidPixelFormat { index: i.to_u32() }
+        }
+        rw_textures.push(RwTextureBinding {
+            name: t.name.clone(),
+            slot: t.slot,
+            format: fmt,
+            is_read: t.is_read,
+            is_3d: t.is_3d,
+            is_array: t.is_array,
+        })
+    }
+    let reflected = ReflectedCompute {
+        entry: spec.entry.clone(),
+        workgroup,
+        ro_buffers,
+        rw_buffers,
+        ro_textures,
+        rw_textures,
+        structs: [],
+        uses_subgroups: false,
+        push_constant_bytes: spec.push_constant_bytes,
+    }
+    validate_compute_fields(reflected)?
+    reflected
+}
+
+pub fn JunctionComputeSpec.to_pipeline_layout(spec: JunctionComputeSpec) -> PipelineLayout fails { ReflectError } {
+    let c = spec.to_reflected()?
+    try {
+        c.to_pipeline_layout(LayoutOptions {})?
+    } catch {
+        _ => fail ReflectError.InvalidLayout
+    }
+}
