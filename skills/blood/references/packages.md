@@ -87,8 +87,9 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `http.tls` | HTTPS for `http` clients (unaudited; not for production) | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `jsonrpc` (early) | JSON-RPC 2.0 messages, clients and servers | pure |
 | `jwt` (early) | signs and verifies JSON Web Tokens | pure |
-| `mcp` (early) | MCP server and stdio | pure |
-| `mcp.stdio` (early) | MCP server and stdio | `Stdio` |
+| `mcp` (early) | MCP server, Streamable HTTP and stdio | pure |
+| `mcp.http` (early) | MCP server, Streamable HTTP and stdio | pure |
+| `mcp.stdio` (early) | MCP server, Streamable HTTP and stdio | `Stdio` |
 | `quic` (early) | QUIC through ngtcp2 and OpenSSL | `Clock`, `Fs`, `Net`, `ffi` |
 | `tls` | TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production) | `Fs` |
 | `tls.io` | TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production) | `Fs`, `Net` |
