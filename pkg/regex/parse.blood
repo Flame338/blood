@@ -156,21 +156,7 @@ priv fn pat_leading_unicode(mut p: Parser, init: Flags) -> bool {
         p.at += 1
         let kind: u8 = pat_peek(mut p)
         if p.pcre_mode && kind == '#' {
-            p.at += 1
-            let closed: bool = false
-            while p.at < p.text.len() {
-                let cb: u8 = p.text.byte(p.at)
-                if cb == '\\' && p.at + 1 < p.text.len() {
-                    p.at += 2
-                } else if cb == ')' {
-                    p.at += 1
-                    closed = true
-                    break
-                } else {
-                    p.at += 1
-                }
-            }
-            if !closed { break }
+            p.at = skip_inline_comment(p.text, p.at + 1)
             continue
         }
         if !(pat_is_flag(kind) || (!p.pcre_mode && kind == 'R')) { break }
