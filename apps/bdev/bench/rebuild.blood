@@ -247,7 +247,10 @@ priv fn rb_replace_unique(src: str, needle: str, replacement: str) -> Option<str
     .Some(std.text.replace(src, needle, replacement))
 }
 
-/// Builds the scrubbed, isolated child environment on top of `ab_scrub_env_prefixes` and `ab_plan_env`.
+/// Builds the isolated child environment on top of `ci_clean_room_filter_blood_env` and
+/// `ab_plan_env`, keeping the clean-room host-toolchain variables (`BLOOD_CC`, `BLOOD_LIBLLVM`,
+/// `BLOOD_LLVM_DLL`, `BLOOD_LLVM_BIN`, `BLOOD_CPU`) while dropping ambient `BLOOD_JOBS` and
+/// `BLOOD_THREADS` so `--jobs 0` selects the compiler default.
 priv fn rb_plan_env(
     base_env: [str],
     root: str,
@@ -256,7 +259,7 @@ priv fn rb_plan_env(
     flavor: std.path.PathFlavor,
     casing: EnvCase,
 ) -> Vec<str> {
-    let scrubbed = ab_scrub_env_prefixes(base_env, ["BLOOD_", "B2_"], casing)
+    let scrubbed = ci_clean_room_filter_blood_env(base_env, casing)
     let std_from_src = std_store is .Disabled
     let planned = ab_plan_env(scrubbed.view_of(), root, true, std_from_src, true, flavor, casing)
     let tmp = std.path.join_in(flavor, root, "tmp")
@@ -270,7 +273,7 @@ priv fn rb_plan_env(
         keys.push("BLOOD_JOBS")
         vals.push("${jobs}")
     }
-    merge_env_overrides(planned.view_of(), [], keys.view_of(), vals.view_of(), casing)
+    merge_env_overrides(planned.view_of(), ["BLOOD_JOBS", "BLOOD_THREADS"], keys.view_of(), vals.view_of(), casing)
 }
 
 priv fn rb_stage_ns(m: AbMetrics, name: str) -> Option<f64> {
@@ -361,36 +364,6 @@ priv fn rb_check_parity(expect: RbExpect, p: RbProfile, sha: str, cold_sha: str)
     }
 }
 
-priv fn rb_is_sep(b: u8, flavor: std.path.PathFlavor) -> bool {
-    b == '/' || (flavor is .Windows && b == '\\')
-}
-
-priv fn rb_trim_sep(p: str, flavor: std.path.PathFlavor) -> str {
-    let n = std.path.normalize_in(flavor, p)
-    let end = n.len()
-    while end > 1u64 && rb_is_sep(n.byte(end - 1u64), flavor) {
-        end -= 1u64
-    }
-    n[0u64..end].clone()
-}
-
-/// Whether resolved path `child` equals `ancestor` or lies strictly beneath it.
-priv fn rb_path_within(child: str, ancestor: str, flavor: std.path.PathFlavor) -> bool {
-    let c = rb_trim_sep(child, flavor)
-    let a = rb_trim_sep(ancestor, flavor)
-    if a.len() == 0u64 || c.len() < a.len() { return false }
-    let ci = flavor is .Windows
-    let cb: [u8] = c
-    let ab: [u8] = a
-    for i in 0u64..ab.len() {
-        let x = if ci { std.text.ascii_lower(cb[i]) } else { cb[i] }
-        let y = if ci { std.text.ascii_lower(ab[i]) } else { ab[i] }
-        if x != y { return false }
-    }
-    if c.len() == a.len() { return true }
-    rb_is_sep(a.byte(a.len() - 1u64), flavor) || rb_is_sep(c.byte(a.len()), flavor)
-}
-
 priv fn rb_staged_roots(include_std: bool) -> Vec<str> {
     let out: Vec<str> = Vec.with_capacity(RB_STAGED_PKGS.len() + 2u64)
     if include_std { out.push("std") }
@@ -399,40 +372,33 @@ priv fn rb_staged_roots(include_std: bool) -> Vec<str> {
     out
 }
 
-/// Rejects a resolved scratch parent located inside any staged source subtree so `rb_copy_tree`
-/// can never copy its own destination into itself.
+/// Rejects a resolved scratch parent located inside any staged source subtree, checking both
+/// lexical containment and `std.sys.FileId` ancestry (so case-insensitive APFS aliases and missing
+/// children under an aliased ancestor are caught and missing file identities fail closed).
 priv fn rb_check_scratch_outside(repo: str, parent: str, include_std: bool, flavor: std.path.PathFlavor) needs { std.sys.Fs } fails { RbErr } {
+    let parent_anc = match bootstrap_ancestor_ids(parent, flavor) {
+        .Ok(ids) => ids,
+        .Err(e) => fail rb_usage(e),
+    }
     for rel in rb_staged_roots(include_std) {
         let joined = std.path.join_in(flavor, repo, rel)
         let src = std.sys.Fs.resolve(joined) ?? joined.clone()
-        if rb_path_within(parent, src, flavor) {
+        if bootstrap_path_same_or_under(src, parent, flavor) {
             fail rb_usage("scratch directory '${parent}' must not lie inside staged source tree '${rel}'")
         }
-    }
-}
-
-priv fn rb_is_excluded(rel: str, leaf: str) -> bool {
-    leaf == ".blood" || leaf == ".git" || rel == "pkg/http/h3" || rel == "pkg/sql/pg"
-}
-
-priv fn rb_copy_tree(src_root: str, dst_root: str, rel: str) needs { std.sys.Fs } fails { RbErr } {
-    let src = "${src_root}/${rel}"
-    let dst = "${dst_root}/${rel}"
-    try {
-        std.sys.Fs.make_dir_all(dst)?
-        for e in std.sys.Fs.list(src)? {
-            let child_rel = "${rel}/${e.name}"
-            if rb_is_excluded(child_rel, e.name) { continue }
-            match e.kind {
-                .Dir => rb_copy_tree(src_root, dst_root, child_rel)?,
-                .File => { let _ = std.sys.Fs.copy_file("${src}/${e.name}", "${dst}/${e.name}")? }
-                .Symlink => fail rb_fail("refusing symlink while staging: ${child_rel}"),
-                .Other => fail rb_fail("refusing non-regular entry while staging: ${child_rel}"),
+        match bootstrap_lstat_opt(src) {
+            .Ok(.Some(st)) => {
+                let sid = match bootstrap_require_file_id(st, src) {
+                    .Ok(id) => id,
+                    .Err(e) => fail rb_usage(e),
+                }
+                if parent_anc.contains(sid) {
+                    fail rb_usage("scratch directory '${parent}' must not lie inside staged source tree '${rel}'")
+                }
             }
+            .Ok(.None) => (),
+            .Err(e) => fail rb_fail(e),
         }
-    } catch {
-        std.sys.IoError { kind, .. } => fail rb_fail("failed to stage ${rel}: ${kind}"),
-        _ => ?,
     }
 }
 
@@ -449,16 +415,28 @@ priv fn rb_read_text(path: str) -> str needs { std.sys.Fs } fails { RbErr } {
     }
 }
 
-priv fn rb_stage_workspace(repo: str, ws: str, include_std: bool) needs { std.sys.Fs } fails { RbErr } {
+priv fn rb_stage_workspace(repo: str, ws: str, include_std: bool, flavor: std.path.PathFlavor) needs { std.sys.Fs } fails { RbErr } {
     for rel in rb_staged_roots(include_std) {
-        rb_copy_tree(repo, ws, rel)?
+        let src = std.path.join_in(flavor, repo, rel)
+        let dst = std.path.join_in(flavor, ws, rel)
+        let skip: Vec<str> = [".blood", ".git"]
+        if rel == "pkg/http" { skip.push("h3") } else if rel == "pkg/sql" { skip.push("pg") }
+        try {
+            std.sys.Fs.make_dir_all(dst)?
+            let top_st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(src))?
+            let active: Vec<std.sys.FileId> = []
+            if std.sys.Stat.file_id(top_st) is .Some(id) { active.push(id) }
+            bdev_copy_tree_rec(src, dst, flavor, skip.view_of(), 0u64, mut active)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail rb_fail("failed to stage ${rel}: ${kind}"),
+        }
     }
     let members = if include_std {
         "[\"std\", \"pkg/**\", \"bench/everyday/todobackend\"]"
     } else {
         "[\"pkg/**\", \"bench/everyday/todobackend\"]"
     }
-    rb_write_text("${ws}/workspace.blood", "Workspace {\n    members: ${members}\n}\n")?
+    rb_write_text(std.path.join_in(flavor, ws, "workspace.blood"), "Workspace {\n    members: ${members}\n}\n")?
 }
 
 /// Output binary path for a fresh-output run, keeping basename `todo` so macOS code signatures and
@@ -467,13 +445,6 @@ priv fn rb_fresh_out_bin(out_dir: str, slot: str, flavor: std.path.PathFlavor) -
     let dir = std.path.join_in(flavor, out_dir, slot)
     let bin = std.path.join_in(flavor, dir, "todo")
     (dir, bin)
-}
-
-priv fn rb_sha256_file(path: str) -> str needs { std.sys.Fs } fails { RbErr } {
-    let bytes = try { std.sys.Fs.read(path)? } catch {
-        std.sys.IoError { kind, .. } => fail rb_fail("failed to read output binary ${path}: ${kind}"),
-    }
-    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
 }
 
 priv fn rb_make_dirs(root: str, flavor: std.path.PathFlavor) -> RbDirs needs { std.sys.Fs } fails { RbErr } {
@@ -518,7 +489,10 @@ priv fn rb_run_build(
     let .Some(profile) = rb_parse_profile(err_text, out_text) else {
         fail rb_fail("${tag}: missing schema-1 --self-profile-json line in compiler output")
     }
-    let sha = rb_sha256_file(out_bin)?
+    let sha = match cli_sha256_file(out_bin) {
+        .Ok(h) => h,
+        .Err(e) => fail rb_fail("failed to hash output binary ${out_bin}: ${e}"),
+    }
     let reason = rb_check_parity(expect, profile, sha, cold_sha)
     let ok = reason.len() == 0u64
     RbSample { wall_ns, sha256: sha, ok, reason, profile }
@@ -642,7 +616,7 @@ priv fn rb_run_suite(opts: RbOpts, base_env: [str]) -> RbReport needs { std.sys.
     if keep { std.sys.Stdio.eprintln("bench-rebuild: work dir ${root}") }
 
     let dirs = rb_make_dirs(root, flavor)?
-    rb_stage_workspace(repo, dirs.ws, stage_std)?
+    rb_stage_workspace(repo, dirs.ws, stage_std, flavor)?
 
     let main_path = std.path.join_in(flavor, dirs.ws, RB_MAIN_REL)
     let dep_path = std.path.join_in(flavor, dirs.ws, RB_DEP_REL)

@@ -181,7 +181,7 @@ pub fn br_dry_run(o: BrOpts, p: BrPlan) -> str {
         } else if kind == "rebuild" {
             let pfx: str = if p.pin.len() > 0u64 { "taskset -c ${p.pin} " } else { "" }
             let bopt: str = if p.blood_arg.len() > 0u64 { " --blood ${blood}" } else { "" }
-            out.push("  cmd: ${pfx}blood-dev bench-rebuild --repo ${o.repo}${bopt} --runs ${rb_runs} --out <tmp.json>\n")
+            out.push("  cmd: ${pfx}blood-dev bench-rebuild --repo ${o.repo}${bopt} --runs ${rb_runs} --work-dir <tmp> --out <tmp.json>\n")
         } else if kind == "blood-pkg" {
             let entry: str = br_raw(jalt(jget(s, "entry"), std.json.Value.Str { value: "" }))
             let target: str = if entry.len() > 0u64 { entry } else { br_raw(jget(s, "package")) }
@@ -433,6 +433,8 @@ priv fn br_run_one(o: BrOpts, p: BrPlan, st: BrSetup, host: BrHost, idx: u64, si
         argv.push(st.blood.clone())
         argv.push("--runs")
         argv.push(rb_runs)
+        argv.push("--work-dir")
+        argv.push(host.work.clone())
         argv.push("--out")
         argv.push(f.data.clone())
         if o.collect { std.sys.Stdio.eprintln("bench/run: ${sid}: --collect-counters (libcnt.so) applies to cli-suite workloads only; skipping") }

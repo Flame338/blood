@@ -607,7 +607,6 @@ pub struct BrGates {
     max_insn: std.json.Value,
 }
 
-/// The gates of suite `id` (the last manifest entry with that id), defaults filled in.
 /// The rows of one `rebuild` suite pair, gating `median_wall_ns` with a 5 ms noise floor.
 priv fn br_rebuild_rows(id: str, b: std.json.Value, c: std.json.Value, max_wall: std.json.Value, mut rows: Vec<BrRow>) fails { BrDie } {
     if jstr_is(jget(b, "status"), "skipped") { return }
@@ -652,7 +651,7 @@ priv fn br_rebuild_rows(id: str, b: std.json.Value, c: std.json.Value, max_wall:
             rows.push(br_absent_row(id, sn, "median_wall_ns", bns, max_wall))
             continue
         }
-        if bv <= 0.0 || cv < 0.0 {
+        if bv <= 0.0 || cv <= 0.0 {
             rows.push(br_flag_row(id, sn, "median_wall_ns", bns, cns, "PARITY_FAIL"))
             continue
         }
@@ -662,6 +661,7 @@ priv fn br_rebuild_rows(id: str, b: std.json.Value, c: std.json.Value, max_wall:
     }
 }
 
+/// The gates of suite `id` (the last manifest entry with that id), defaults filled in.
 priv fn br_gates(manifest: std.json.Value, id: str) -> BrGates {
     let g: std.json.Value = std.json.Value.Null
     for s in jitems(jget(manifest, "suites")) {

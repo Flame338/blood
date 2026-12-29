@@ -294,29 +294,6 @@ priv fn ab_cpu_count() -> u64 needs { std.sys.Env, std.sys.Process } {
     if n > 0u64 { n } else { 1u64 }
 }
 
-/// Drops `KEY=VALUE` entries whose key starts with any prefix in `prefixes` under `casing`.
-priv fn ab_scrub_env_prefixes(base_env: [str], prefixes: [str], casing: EnvCase) -> Vec<str> {
-    let ci: bool = casing is EnvCase.Insensitive
-    let out: Vec<str> = Vec.with_capacity(base_env.len())
-    for entry in base_env {
-        let eb: [u8] = entry
-        let eq: u64 = std.text.find_byte_in(entry, 0u64, eb.len(), '=')
-        if eq == 0u64 || eq >= eb.len() { out.push(entry.clone()); continue }
-        let drop_it: bool = for pfx in prefixes {
-            let pb: [u8] = pfx
-            if eq < pb.len() { continue }
-            let matched: bool = for i in 0u64..pb.len() {
-                let a: u8 = if ci { std.text.ascii_lower(eb[i]) } else { eb[i] }
-                let b: u8 = if ci { std.text.ascii_lower(pb[i]) } else { pb[i] }
-                if a != b { break false }
-            } else { true }
-            if matched { break true }
-        } else { false }
-        if !drop_it { out.push(entry.clone()) }
-    }
-    out
-}
-
 priv fn ab_make_scratch_in(parent: str, prefix: str) -> Result<str, str> needs { std.sys.Fs } {
     let flavor: std.path.PathFlavor = std.path.host_flavor()
     let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
