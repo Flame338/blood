@@ -84,9 +84,9 @@ benchmarks in `bench.blood`:
 
 This native harness is `bsqlite`-only (for profiling and relative `-O3` comparisons; it asserts
 non-empty results and calibration-independent checksums, while cross-engine digest parity against
-`libsqlite3` lives in `bench_v2` above). Use `bench/bsqlite/native/run.sh` to stage it alongside
-`std` and `pkg/bsqlite` without editing root `workspace.blood`. Set `STAGE_DIR` (outside `std/`,
-`pkg/bsqlite/`, and `bench/bsqlite/native/`) to reuse both `ws/` and `db/` across repeated runs.
+`libsqlite3` lives in `bench_v2` above). Use `blood-dev bench-bsqlite-native` to stage it alongside
+`std` and `pkg/bsqlite` without editing root `workspace.blood`. Set `STAGE_DIR` (outside the
+repository) to reuse both `ws/` and `db/` across repeated runs.
 `profile` passes `--release` by default unless `--release`, `--prove`, `--profdata`, or `--static`
 is supplied (`build` likewise omits `--release` when `--dev` is supplied). Bare `--save`/`--compare`
 tags live under `STAGE_DIR/ws/.blood/` (so pass `STAGE_DIR` to persist tags); pass absolute paths
@@ -94,11 +94,11 @@ inside `--against CMD` or `--pgo` options.
 
 ```sh
 # Type-check and run the native -O3 benchmark suite
-BLOOD_STD_STORE=0 sh bench/bsqlite/native/run.sh check
-BLOOD_STD_STORE=0 sh bench/bsqlite/native/run.sh bench
+blood-dev bench-bsqlite-native check
+blood-dev bench-bsqlite-native bench
 
 # Profile allocation sites or CPU stacks via bsqlite_bench.main
 # CLI: [all|<name>|--list] [iters]  (or env BSQLITE_BENCH / BSQLITE_BENCH_ITERS; default: all 10)
-BLOOD_STD_STORE=0 sh bench/bsqlite/native/run.sh profile --alloc -- win_sliding_sum_100 50
-BLOOD_STD_STORE=0 sh bench/bsqlite/native/run.sh profile --sample -- win_sliding_sum_100 200
+blood-dev bench-bsqlite-native profile --alloc -- win_sliding_sum_100 50
+blood-dev bench-bsqlite-native profile --sample -- win_sliding_sum_100 200
 ```

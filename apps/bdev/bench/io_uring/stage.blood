@@ -77,9 +77,13 @@ priv fn iu_scan_no_symlinks(base: str) needs { std.sys.Fs } fails { BenchDie } {
     }
 }
 
-priv fn iu_validate_stage_base(base: str, repo: str) needs { std.sys.Fs } fails { BenchDie } {
+priv struct IuStageMarker { priv owner: str, priv name: str, priv value: str }
+
+priv fn iu_validate_stage_base_for(
+    base: str, repo: str, spec: IuStageMarker, dirs: [str], entries: [str],
+) needs { std.sys.Fs } fails { BenchDie } {
     iu_check_no_repo_overlap(base, repo)?
-    let marker: str = std.path.join(base, IU_STAGE_MARKER)
+    let marker: str = std.path.join(base, spec.name)
     let marker_st: Option<std.sys.Stat> = iu_reject_symlink(marker)?
     if marker_st is .Some(st) && !(st.kind is .File) { fail bench_die("STAGE_DIR marker is not a regular file") }
     let listing: std.os.DirListing = try { std.sys.Fs.list_lossless(base)? } catch {
@@ -87,33 +91,37 @@ priv fn iu_validate_stage_base(base: str, repo: str) needs { std.sys.Fs } fails 
     }
     if !listing.entries.is_empty() || !listing.invalid.is_empty() {
         if marker_st.is_none() {
-            fail bench_die("STAGE_DIR is non-empty and not owned by bench-io-uring (missing $IU_STAGE_MARKER)")
+            fail bench_die("STAGE_DIR is non-empty and not owned by ${spec.owner} (missing ${spec.name})")
         }
-        let val: str = try { std.sys.Fs.read_text(marker)? } catch {
+        let val: str = try {
+            std.sys.Fs.read_regular_bounded_nofollow(marker, 128u64)?.to_str()?
+        } catch {
             std.sys.IoError { .. } | std.Malformed { .. } => fail bench_die("STAGE_DIR marker is invalid or unreadable"),
         }
-        if val != IU_STAGE_MARKER_VAL && val != "$IU_STAGE_MARKER_VAL\n" {
+        if val != spec.value && val != "${spec.value}\n" {
             fail bench_die("STAGE_DIR marker is invalid or unreadable")
         }
     }
     if !listing.invalid.is_empty() { fail bench_die("STAGE_DIR contains a non-UTF-8 entry") }
-    for rel in ["ws", "db", "ws/pkg", "ws/bench"] {
-        iu_check_stage_path(base, repo, std.path.join(base, rel), .Dir)?
-    }
-    for rel in ["ws/std", "ws/bench/io-uring", "ws/workspace.blood"] {
-        iu_check_stage_path(base, repo, std.path.join(base, rel), .Entry)?
-    }
+    for rel in dirs { iu_check_stage_path(base, repo, std.path.join(base, rel), .Dir)? }
+    for rel in entries { iu_check_stage_path(base, repo, std.path.join(base, rel), .Entry)? }
     if iu_lstat_opt(std.path.join(base, "ws/workspace.blood"))? is .Some(st) && !(st.kind is .File) {
         fail bench_die("STAGE_DIR workspace.blood is not a regular file")
-    }
-    for i in 0..IU_STAGE_PKGS.len() {
-        iu_check_stage_path(base, repo, std.path.join(base, "ws/pkg/${IU_STAGE_PKGS[i]}"), .Entry)?
     }
     iu_scan_no_symlinks(base)?
 }
 
-/// Validates a user-supplied `STAGE_DIR` before resolving `BLOOD` or touching the filesystem.
-priv fn iu_prepare_stage_plan(call_dir: str, repo: str, raw_stage: str) -> IuStagePlan
+priv fn iu_validate_stage_base(base: str, repo: str) needs { std.sys.Fs } fails { BenchDie } {
+    let entries: Vec<str> = ["ws/std", "ws/bench/io-uring", "ws/workspace.blood"]
+    for i in 0..IU_STAGE_PKGS.len() { entries.push("ws/pkg/${IU_STAGE_PKGS[i]}") }
+    let spec: IuStageMarker = IuStageMarker {
+        owner: "bench-io-uring", name: IU_STAGE_MARKER, value: IU_STAGE_MARKER_VAL,
+    }
+    iu_validate_stage_base_for(base, repo, spec, ["ws", "db", "ws/pkg", "ws/bench"], entries.view_of())?
+}
+
+/// Resolves a user-supplied `STAGE_DIR` and checks repository overlap without touching disk.
+priv fn iu_resolve_stage_plan(call_dir: str, repo: str, raw_stage: str) -> IuStagePlan
     needs { std.sys.Fs } fails { BenchDie } {
     let raw_base: str = iu_trim_slashes(std.path.join(call_dir, raw_stage))
     match try std.sys.Fs.lstat(raw_base) {
@@ -121,7 +129,7 @@ priv fn iu_prepare_stage_plan(call_dir: str, repo: str, raw_stage: str) -> IuSta
             if st.kind is .Symlink { fail bench_die("STAGE_DIR component must not be a symlink") }
             if !(st.kind is .Dir) { fail bench_die("STAGE_DIR is not a directory") }
             let base: str = iu_resolve_or_die(raw_base, "STAGE_DIR is not readable")?
-            iu_validate_stage_base(base, repo)?
+            iu_check_no_repo_overlap(base, repo)?
             IuStagePlan { path: base, exists: true }
         },
         .Err(std.sys.IoError { kind: .NotFound, .. }) => {
@@ -154,15 +162,28 @@ priv fn iu_prepare_stage_plan(call_dir: str, repo: str, raw_stage: str) -> IuSta
     }
 }
 
-priv fn iu_write_stage_marker(base: str) needs { std.sys.Fs } fails { BenchDie } {
-    let mp: str = std.path.join(base, IU_STAGE_MARKER)
+/// Validates a user-supplied `STAGE_DIR` before resolving `BLOOD` or touching the filesystem.
+priv fn iu_prepare_stage_plan(call_dir: str, repo: str, raw_stage: str) -> IuStagePlan
+    needs { std.sys.Fs } fails { BenchDie } {
+    let plan: IuStagePlan = iu_resolve_stage_plan(call_dir, repo, raw_stage)?
+    if plan.exists { iu_validate_stage_base(plan.path, repo)? }
+    plan
+}
+
+priv fn iu_write_stage_marker_for(base: str, marker_name: str, marker_val: str)
+    needs { std.sys.Fs } fails { BenchDie } {
+    let mp: str = std.path.join(base, marker_name)
     if iu_lstat_opt(mp)?.is_some() { return }
     let fd: std.os.Fd = try { std.sys.Fs.open(mp, .CreateNew)? } catch {
         std.sys.IoError { .. } => fail bench_die("cannot create STAGE_DIR marker"),
     }
-    let wr: std.Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, "$IU_STAGE_MARKER_VAL\n")
+    let wr: std.Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, "$marker_val\n")
     std.sys.Fs.close_quiet(move fd)
     if wr is .Err(_) { fail bench_die("cannot write STAGE_DIR marker") }
+}
+
+priv fn iu_write_stage_marker(base: str) needs { std.sys.Fs } fails { BenchDie } {
+    iu_write_stage_marker_for(base, IU_STAGE_MARKER, IU_STAGE_MARKER_VAL)?
 }
 
 priv fn iu_resolve_blood(call_dir: str, blood_env: Option<str>) -> str

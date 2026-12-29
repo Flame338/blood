@@ -1,0 +1,446 @@
+/// Isolated workspace staging and runner for `blood-dev bench-bsqlite-native`.
+/// Stages `std`, `pkg/bsqlite`, and `bench/bsqlite/native` outside the repository so the root
+/// `workspace.blood` stays untouched.
+namespace bdev
+
+priv layer BsqliteNativeRunner = {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals,
+}
+
+priv const BSQLITE_NATIVE_STAGE_MARKER: str = ".bsqlite-native-stage"
+priv const BSQLITE_NATIVE_STAGE_MARKER_VAL: str = "bsqlite-native-stage-v1"
+priv const BSQLITE_NATIVE_WORKSPACE_BLOOD: str =
+    "Workspace { members: [\"std\", \"pkg/bsqlite\", \"bench/bsqlite/native\"] }\n"
+priv const BSQLITE_NATIVE_STAGE_DIRS: [str; 5] = ["ws", "db", "ws/pkg", "ws/bench", "ws/bench/bsqlite"]
+priv const BSQLITE_NATIVE_STAGE_ENTRIES: [str; 4] = [
+    "ws/std", "ws/pkg/bsqlite", "ws/bench/bsqlite/native", "ws/workspace.blood",
+]
+priv const BSQLITE_NATIVE_SOURCES: [str; 3] = ["std", "pkg/bsqlite", "bench/bsqlite/native"]
+priv const BSQLITE_NATIVE_PATH_FLAGS: [str; 7] = [
+    "-o", "--sums", "--folded", "--profdata", "--twin", "--std-store", "--self-profile-trace",
+]
+
+@derive(Copy, std.Eq, std.Show)
+priv enum BsqliteNativeVerbKind { Bench, Profile, Check, Build }
+
+@derive(Copy, std.Eq, std.Show)
+priv enum BsqliteNativeTagMode { ForcePath, PathOrTag }
+
+@derive(std.Eq, std.Show)
+priv enum BsqliteNativeVerb { Bench, Profile, Check, Build { out: str } }
+
+priv struct BsqliteNativeEnvInputs {
+    priv blood: Option<std.bytes.Bytes>, priv stage_dir: Option<std.bytes.Bytes>,
+}
+
+@derive(std.Eq, std.Show)
+priv struct BsqliteNativeConfig {
+    priv repo_arg: Option<str>, priv blood_env: Option<str>, priv stage_dir: Option<str>,
+    priv verb: BsqliteNativeVerb, priv args: Vec<str>,
+}
+
+@derive(std.Eq, std.Show)
+priv enum BsqliteNativeParsedCli { Help { text: str }, Run { config: BsqliteNativeConfig } }
+
+@derive(std.Eq, std.Show)
+priv struct BsqliteNativeForwarded { priv pass_release: bool, priv args: Vec<str> }
+
+@derive(cli.Command)
+@cli.Command(name: "blood-dev bench-bsqlite-native",
+    about: "Stage and run the bench/bsqlite/native harness in an isolated workspace")
+priv enum BsqliteNativeRawCli {
+    @cli.Command(help: "Run bench/bsqlite/native/bench.blood via blood bench")
+    Bench {
+        @cli.Command(last_wins: true, value_name: "DIR", help: "Repository root (default: from cwd)")
+        repo: Option<std.path.OsPath>,
+        @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true,
+            value_name: "ARGS", help: "Arguments forwarded to blood bench")
+        args: Vec<str>,
+    },
+    @cli.Command(help: "Profile bsqlite_bench.main via blood profile (--release by default)")
+    Profile {
+        @cli.Command(last_wins: true, value_name: "DIR", help: "Repository root (default: from cwd)")
+        repo: Option<std.path.OsPath>,
+        @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true,
+            value_name: "ARGS", help: "Arguments forwarded to blood profile")
+        args: Vec<str>,
+    },
+    @cli.Command(help: "Type-check bench/bsqlite/native via blood check")
+    Check {
+        @cli.Command(last_wins: true, value_name: "DIR", help: "Repository root (default: from cwd)")
+        repo: Option<std.path.OsPath>,
+        @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true,
+            value_name: "ARGS", help: "Arguments forwarded to blood check")
+        args: Vec<str>,
+    },
+    @cli.Command(help: "Build bsqlite_bench.main via blood build (--release by default)")
+    Build {
+        @cli.Command(last_wins: true, value_name: "DIR", help: "Repository root (default: from cwd)")
+        repo: Option<std.path.OsPath>,
+        @cli.Command(short: "o", long: "out", last_wins: true, value_name: "OUT", help: "Output binary path")
+        out: std.path.OsPath,
+        @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true,
+            value_name: "ARGS", help: "Arguments forwarded to blood build")
+        args: Vec<str>,
+    },
+}
+
+priv fn bsqlite_native_verb_kind(verb: BsqliteNativeVerb) -> BsqliteNativeVerbKind {
+    match verb { .Bench => .Bench, .Profile => .Profile, .Check => .Check, .Build { .. } => .Build }
+}
+
+priv fn bsqlite_native_bytes_starts_with(hay: [u8], prefix: [u8]) -> bool {
+    hay.len() >= prefix.len() && hay[0..prefix.len()] == prefix
+}
+
+/// Returns the index where forwarded compiler arguments begin after a known subcommand and its
+/// leading wrapper flags, so unknown long flags like `--alloc` or `--dev` and a leading `--`
+/// pass straight through without `std.cli` rejecting them.
+priv fn bsqlite_native_split_index(args: [std.bytes.Bytes]) -> u64 {
+    if args.is_empty() { return 0 }
+    let sub: [u8] = args[0].view_of()
+    let is_build: bool = sub == b"build"
+    if !(is_build || sub == b"bench" || sub == b"profile" || sub == b"check") { return args.len() }
+    let i: u64 = 1
+    while i < args.len() {
+        let tok: [u8] = args[i].view_of()
+        if tok == b"-h" || tok == b"--help" || tok == b"--help-all"
+            || bsqlite_native_bytes_starts_with(tok, b"--repo=")
+            || (is_build && bsqlite_native_bytes_starts_with(tok, b"--out="))
+        {
+            i += 1
+        } else if tok == b"--repo" || (is_build && (tok == b"-o" || tok == b"--out")) {
+            i = if i + 1 < args.len() { i + 2 } else { i + 1 }
+        } else {
+            break ()
+        }
+    }
+    i
+}
+
+priv fn bsqlite_native_decode_forwarded(raw: [std.bytes.Bytes]) -> Vec<str> fails { BenchDie } {
+    let out: Vec<str> = Vec.with_capacity(raw.len())
+    for item in raw {
+        let bs: [u8] = item.view_of()
+        for j in 0..bs.len() {
+            if bs[j] == 0u8 { fail bench_die("forwarded argument must not contain NUL bytes") }
+        }
+        let text: str = try { item.to_str()? } catch {
+            std.Malformed { .. } => fail bench_die("forwarded argument must be valid UTF-8"),
+        }
+        out.push(text)
+    }
+    out
+}
+
+priv fn bsqlite_native_make_config(
+    repo: Option<std.path.OsPath>, env: BsqliteNativeEnvInputs,
+    move verb: BsqliteNativeVerb, move args: Vec<str>,
+) -> BsqliteNativeParsedCli fails { BenchDie } {
+    .Run { config: BsqliteNativeConfig {
+        repo_arg: bench_opt_utf8_path(repo, "--repo")?,
+        blood_env: iu_opt_env_path(env.blood, "BLOOD")?,
+        stage_dir: iu_opt_env_path(env.stage_dir, "STAGE_DIR")?,
+        verb, args,
+    } }
+}
+
+/// Parses raw OS-byte CLI arguments and `BLOOD` / `STAGE_DIR` before any filesystem side effects.
+priv fn bsqlite_native_parse_args_bytes(
+    args: [std.bytes.Bytes], env: BsqliteNativeEnvInputs,
+) -> BsqliteNativeParsedCli fails { BenchDie } {
+    let split: u64 = bsqlite_native_split_index(args)
+    let parsed: BsqliteNativeRawCli = try {
+        cli.parse_versioned_bytes<BsqliteNativeRawCli>(
+            "blood-dev bench-bsqlite-native", "", args[0..split],
+        )?
+    } catch {
+        u => match u.kind {
+            .Help { .. } | .Version | .Completion { .. } => return .Help { text: u.message },
+            .Error { err } => fail bench_usage_to_die(err),
+        },
+    }
+    let forwarded: Vec<str> = bsqlite_native_decode_forwarded(args[split..args.len()])?
+    match move parsed {
+        .Bench { repo, .. } => bsqlite_native_make_config(repo, env, .Bench, move forwarded)?,
+        .Profile { repo, .. } => bsqlite_native_make_config(repo, env, .Profile, move forwarded)?,
+        .Check { repo, .. } => bsqlite_native_make_config(repo, env, .Check, move forwarded)?,
+        .Build { repo, out, .. } => {
+            let (checked, _): (std.path.OsPath, str) = bench_parse_out_file(out)?
+            let out_str: str = bench_require_utf8_path(checked, "--out")?
+            bsqlite_native_make_config(repo, env, .Build { out: out_str }, move forwarded)?
+        },
+    }
+}
+
+priv fn bsqlite_native_is_path_flag(flag: str) -> bool {
+    for f in BSQLITE_NATIVE_PATH_FLAGS { if f == flag { return true } }
+    false
+}
+
+priv fn bsqlite_native_resolve_path(call_dir: str, val: str) -> str {
+    if val.is_empty() || val == "-" || std.path.is_abs(val) { val.clone() }
+    else { std.path.join(call_dir, val) }
+}
+
+priv fn bsqlite_native_resolve_diff_asm(call_dir: str, val: str) -> str {
+    if val.starts_with(":") { val.clone() } else { bsqlite_native_resolve_path(call_dir, val) }
+}
+
+priv fn bsqlite_native_resolve_path_or_tag(
+    call_dir: str, val: str, kind: BsqliteNativeVerbKind, mode: BsqliteNativeTagMode,
+) -> str {
+    if mode is .ForcePath { return bsqlite_native_resolve_path(call_dir, val) }
+    if val.is_empty() || val == "-" || std.path.is_abs(val) { return val.clone() }
+    if val.contains("/") || val == "." || val == ".."
+        || val.ends_with(".json") || val.ends_with(".jsonl")
+        || (val.contains("\\") && kind is .Profile)
+    {
+        return std.path.join(call_dir, val)
+    }
+    val.clone()
+}
+
+priv fn bsqlite_native_rewrite_value(
+    call_dir: str, flag: str, val: str, kind: BsqliteNativeVerbKind, save_mode: BsqliteNativeTagMode,
+) -> Option<str> {
+    if bsqlite_native_is_path_flag(flag) || flag == "--emit-header" {
+        return .Some(bsqlite_native_resolve_path(call_dir, val))
+    }
+    if flag == "--diff-asm" { return .Some(bsqlite_native_resolve_diff_asm(call_dir, val)) }
+    if flag == "--save" { return .Some(bsqlite_native_resolve_path_or_tag(call_dir, val, kind, save_mode)) }
+    if flag == "--compare" { return .Some(bsqlite_native_resolve_path_or_tag(call_dir, val, kind, .PathOrTag)) }
+    .None
+}
+
+/// Computes the default `--release` flag and rewrites caller-relative file flags before `--`.
+priv fn bsqlite_native_rewrite_args(
+    call_dir: str, kind: BsqliteNativeVerbKind, args: [str],
+) -> BsqliteNativeForwarded {
+    let pass_release: bool = kind is .Profile || kind is .Build
+    let save_mode: BsqliteNativeTagMode = .PathOrTag
+    for arg in args {
+        if arg == "--" { break () }
+        match kind {
+            .Profile => {
+                if arg == "--release" || arg == "--prove" || arg == "--profdata"
+                    || arg == "--static" || arg.starts_with("--profdata=")
+                { pass_release = false }
+                else if arg == "--samply" { save_mode = .ForcePath }
+            },
+            .Build => if arg == "--release" || arg == "--dev" { pass_release = false },
+            .Bench | .Check => (),
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity(args.len())
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--" {
+            for j in i..args.len() { out.push(args[j].clone()) }
+            break ()
+        }
+        let takes_next: bool = i + 1 < args.len() && !(arg == "--emit-header" && args[i + 1].starts_with("-"))
+        if takes_next
+            && bsqlite_native_rewrite_value(call_dir, arg, args[i + 1], kind, save_mode) is .Some(rewritten)
+        {
+            out.push(arg.clone())
+            out.push(rewritten)
+            i += 2
+            continue
+        }
+        if (try std.text.split_once(arg, "=")) is .Ok(pair)
+            && bsqlite_native_rewrite_value(call_dir, pair.before, pair.after, kind, save_mode) is .Some(rw)
+        {
+            out.push("${pair.before}=$rw")
+        } else {
+            out.push(arg.clone())
+        }
+        i += 1
+    }
+    BsqliteNativeForwarded { pass_release, args: out }
+}
+
+priv fn bsqlite_native_verify_stage_dir(base: str) needs { std.sys.Fs, std.sys.Process } fails { BenchDie } {
+    let .Some(st) = iu_reject_symlink(base)? else { fail bench_die("STAGE_DIR is not readable") }
+    if !(st.kind is .Dir) { fail bench_die("STAGE_DIR is not a directory") }
+    let shown: str = std.text.escape_term_hazards(base)
+    if verify_dir_owner_mode(shown, base, st, "STAGE_DIR", .NoGroupOtherWrite) is .Err(msg) {
+        fail bench_die(msg)
+    }
+}
+
+priv fn bsqlite_native_validate_stage_base(base: str, repo: str) needs { std.sys.Fs } fails { BenchDie } {
+    let spec: IuStageMarker = IuStageMarker {
+        owner: "bench-bsqlite-native", name: BSQLITE_NATIVE_STAGE_MARKER, value: BSQLITE_NATIVE_STAGE_MARKER_VAL,
+    }
+    iu_validate_stage_base_for(base, repo, spec, BSQLITE_NATIVE_STAGE_DIRS, BSQLITE_NATIVE_STAGE_ENTRIES)?
+}
+
+priv fn bsqlite_native_copy_dir(from: str, to: str) needs { std.sys.Fs } fails { BenchDie } {
+    try {
+        tls_bogo_mkdir_p_private(to)?
+        let top: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(from))?
+        let active: Vec<std.sys.FileId> = []
+        if std.sys.Stat.file_id(top) is .Some(id) { active.push(id) }
+        bdev_copy_tree_rec(from, to, std.path.host_flavor(), [".blood", ".git"], 0u64, mut active)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail bench_die_code(1u8, "failed to copy staged sources ($kind)"),
+    }
+}
+
+priv fn bsqlite_native_build_argv(
+    blood: str, db: str, verb: BsqliteNativeVerb, out_path: Option<str>, forwarded: BsqliteNativeForwarded,
+) -> Vec<str> fails { BenchDie } {
+    let argv: Vec<str> = [blood.clone(), "--db", db.clone()]
+    match verb {
+        .Check => for a in ["check", "bench/bsqlite/native/"] { argv.push(a.clone()) },
+        .Bench => for a in ["bench", "bench/bsqlite/native/bench.blood"] { argv.push(a.clone()) },
+        .Profile => {
+            for a in ["profile", "bsqlite_bench.main"] { argv.push(a.clone()) }
+            if forwarded.pass_release { argv.push("--release") }
+        },
+        .Build { .. } => {
+            let .Some(out) = out_path else { fail bench_die("missing --out path") }
+            argv.push("build")
+            if forwarded.pass_release { argv.push("--release") }
+            for a in ["bsqlite_bench.main", "-o", out.clone()] { argv.push(a.clone()) }
+        },
+    }
+    for a in forwarded.args { argv.push(a.clone()) }
+    argv
+}
+
+priv fn bsqlite_native_populate_and_run(
+    base: str, repo: str, blood: str, verb: BsqliteNativeVerb, out_path: Option<str>,
+    forwarded: BsqliteNativeForwarded, watch: Option<std.sys.SignalWatcher>,
+) needs { BsqliteNativeRunner } fails { BenchDie } {
+    let env: Vec<str> = iu_child_env(.StagedCompiler)
+    let (ws, db): (str, str) = (std.path.join(base, "ws"), std.path.join(base, "db"))
+    for rel in BSQLITE_NATIVE_STAGE_DIRS {
+        let dir: str = std.path.join(base, rel)
+        iu_check_stage_path(base, repo, dir, .Dir)?
+        try { tls_bogo_mkdir_p_private(dir)? }
+            catch { std.sys.IoError { .. } => fail bench_die("cannot create stage dir") }
+        iu_check_stage_path(base, repo, dir, .Dir)?
+    }
+    for rel in BSQLITE_NATIVE_STAGE_ENTRIES {
+        iu_check_stage_path(base, repo, std.path.join(base, rel), .Entry)?
+    }
+    for rel in BSQLITE_NATIVE_SOURCES {
+        iu_check_signals(watch)?
+        let dst: str = std.path.join(ws, rel)
+        try { std.sys.Fs.remove_tree(dst)? }
+            catch { std.sys.IoError { .. } => fail bench_die("cannot clean staged workspace") }
+        bsqlite_native_copy_dir(std.path.join(repo, rel), dst)?
+    }
+    let ws_file: str = std.path.join(ws, "workspace.blood")
+    if iu_lstat_opt(ws_file)? is .Some(st) && !(st.kind is .File) {
+        fail bench_die("STAGE_DIR workspace.blood is not a regular file")
+    }
+    try { std.sys.Fs.write_atomic(ws_file, BSQLITE_NATIVE_WORKSPACE_BLOOD)? }
+        catch { std.sys.IoError { .. } => fail bench_die("cannot write staged workspace.blood") }
+    if out_path is .Some(out) {
+        let out_os: std.path.OsPath = std.path.OsPath.from_str(out)
+        iu_check_out_target(out_os)?
+        bench_ensure_parent_os(out_os, "--out", .Create)?
+        iu_check_out_target(out_os)?
+    }
+    let argv: Vec<str> = bsqlite_native_build_argv(blood, db, verb, out_path, forwarded)?
+    let rc: u64 = iu_run_watched(argv, ws, env, .Inherit, .Inherit, watch)?
+    if rc != 0 { fail bench_die_code(iu_clamp_exit(rc), "") }
+}
+
+priv fn bsqlite_native_execute(
+    call_dir: str, config: BsqliteNativeConfig, watch: Option<std.sys.SignalWatcher>,
+) needs { BsqliteNativeRunner } fails { BenchDie } {
+    let repo: str = bench_discover_repo(call_dir, config.repo_arg, "bench/bsqlite/native/package.blood", .Exists)?
+    for rel in BSQLITE_NATIVE_SOURCES {
+        if !bench_is_dir(std.path.join(repo, rel)) { fail bench_die("repository is missing $rel") }
+    }
+    let out_path: Option<str> = match config.verb {
+        .Build { out } => {
+            let resolved: str = if std.path.is_abs(out) { out.clone() } else { std.path.join(call_dir, out) }
+            if resolved.ends_with("/") || bench_is_dir(resolved) {
+                fail bench_die("--out must name a file, not a directory")
+            }
+            let out_os: std.path.OsPath = std.path.OsPath.from_str(resolved)
+            iu_check_out_target(out_os)?
+            bench_ensure_parent_os(out_os, "--out", .CheckOnly)?
+            .Some(resolved)
+        },
+        _ => .None,
+    }
+    let plan_opt: Option<IuStagePlan> = match config.stage_dir {
+        .Some(raw) => {
+            let plan: IuStagePlan = iu_resolve_stage_plan(call_dir, repo, raw)?
+            if plan.exists {
+                bsqlite_native_verify_stage_dir(plan.path)?
+                bsqlite_native_validate_stage_base(plan.path, repo)?
+            }
+            .Some(plan)
+        },
+        .None => .None,
+    }
+    let blood: str = iu_resolve_blood(call_dir, config.blood_env)?
+    let forwarded: BsqliteNativeForwarded =
+        bsqlite_native_rewrite_args(call_dir, bsqlite_native_verb_kind(config.verb), config.args.view_of())
+    if plan_opt is .Some(plan) {
+        let base: str = if plan.exists { plan.path.clone() } else {
+            try { tls_bogo_mkdir_p_private(plan.path)? }
+                catch { std.sys.IoError { .. } => fail bench_die("cannot create STAGE_DIR") }
+            let _ = iu_reject_symlink(plan.path)?
+            iu_resolve_or_die(plan.path, "STAGE_DIR is not readable")?
+        }
+        bsqlite_native_verify_stage_dir(base)?
+        bsqlite_native_validate_stage_base(base, repo)?
+        iu_write_stage_marker_for(base, BSQLITE_NATIVE_STAGE_MARKER, BSQLITE_NATIVE_STAGE_MARKER_VAL)?
+        bsqlite_native_populate_and_run(base, repo, blood, config.verb, out_path, forwarded, watch)?
+        return
+    }
+    let td: std.r#test.TempDir = try { std.r#test.TempDir.with_prefix("bsqlite-bench")? }
+        catch { std.sys.IoError { .. } => fail bench_die("cannot create temp stage directory (check TMPDIR)") }
+    defer std.r#test.TempDir.close_quiet(move td)
+    let base: str = iu_resolve_or_die(td.path(), "cannot resolve temp stage directory")?
+    iu_check_no_repo_overlap(base, repo)?
+    iu_write_stage_marker_for(base, BSQLITE_NATIVE_STAGE_MARKER, BSQLITE_NATIVE_STAGE_MARKER_VAL)?
+    bsqlite_native_populate_and_run(base, repo, blood, config.verb, out_path, forwarded, watch)?
+}
+
+priv fn bsqlite_native_run_cli(raw: [std.bytes.Bytes]) -> u8 needs { BsqliteNativeRunner } {
+    let env: BsqliteNativeEnvInputs = BsqliteNativeEnvInputs {
+        blood: std.sys.Env.var_bytes("BLOOD"), stage_dir: std.sys.Env.var_bytes("STAGE_DIR"),
+    }
+    let res: std.Result<u8, BenchDie> = try {
+        match bsqlite_native_parse_args_bytes(raw, env)? {
+            .Help { text } => write_stdout_or_err(if text.ends_with("\n") { text } else { "$text\n" }, 0u8),
+            .Run { config } => {
+                let call_dir: str = iu_resolve_or_die(".", "cannot determine working directory")?
+                let watch: Option<std.sys.SignalWatcher> = iu_open_signals()?
+                let inner: std.Result<(), BenchDie> = try bsqlite_native_execute(call_dir, config, watch)
+                bench_close_signals(move watch)
+                if inner is .Err(e) { fail e }
+                0u8
+            },
+        }
+    }
+    match res {
+        .Ok(code) => code,
+        .Err(BenchDie { code, msg }) => {
+            if !msg.is_empty() {
+                std.sys.Stdio.eprintln("blood-dev bench-bsqlite-native: ${std.text.escape_term_hazards(msg)}")
+            }
+            code
+        },
+    }
+}
+
+priv fn bsqlite_native_raw(raw: [std.bytes.Bytes]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    provide { std.sys.Signals.Live } { bsqlite_native_run_cli(raw) }
+}
+
+priv fn bsqlite_native_words(words: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    bsqlite_native_raw(bench_words_to_bytes(words).view_of())
+}
