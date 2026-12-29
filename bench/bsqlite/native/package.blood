@@ -1,5 +1,5 @@
 /// Standalone native Blood benchmark and profiling harness for `pkg/bsqlite`.
-/// Staged alongside `std` and `pkg/bsqlite` via `blood-dev bench-bsqlite-native`
+/// Staged alongside `std` and `pkg/bsqlite` via `bench/bsqlite/native/run.sh`
 /// so the root `workspace.blood` stays untouched.
 Package {
     name: "bsqlite_bench"
