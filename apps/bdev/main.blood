@@ -296,8 +296,8 @@ pub enum Cmd {
         @cli.Command(positional: true, help: "tls-audit-dump arguments", value_name: "ARG")
         args: Vec<str>,
     },
-    /// Run pkg/ui shader and Android check helpers; flags are parsed raw.
-    @cli.Command(help: "Run pkg/ui shader and Android check helpers (see ui --help)")
+    /// Run pkg/ui shader parity and Metal library helpers; flags are parsed raw.
+    @cli.Command(help: "Run pkg/ui shader parity and Metal library helpers (see ui --help)")
     Ui {
         @cli.Command(positional: true, help: "ui arguments", value_name: "ARG")
         args: Vec<str>,

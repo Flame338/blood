@@ -1,5 +1,5 @@
-/// CLI entrypoint and shared I/O, tool-resolution, environment, and subprocess helpers for
-/// `blood-dev ui` (replacing the standalone `pkg/ui` shader and Android shell scripts).
+/// CLI entrypoint and shared I/O, environment, and subprocess helpers for `blood-dev ui`
+/// (replacing `pkg/ui/build-shaders.sh` and `pkg/ui/mac/build-metallib.sh`).
 namespace bdev
 
 priv const UI_PROG: str = "blood-dev ui"
@@ -24,34 +24,17 @@ priv const UI_ENV_TEMP_KEYS: [str; 3] = ["TMPDIR", "TMP", "TEMP"]
 
 priv const UI_ENV_METAL_KEYS: [str; 3] = ["DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS"]
 
-priv const UI_ENV_ADB_KEYS: [str; 7] = [
-    "ANDROID_ADB_SERVER_PORT",
-    "ADB_SERVER_SOCKET",
-    "ADB_VENDOR_KEYS",
-    "ANDROID_VENDOR_KEYS",
-    "ANDROID_SDK_HOME",
-    "ANDROID_USER_HOME",
-    "XDG_RUNTIME_DIR",
-]
-
-priv enum UiError {
-    Usage { message: str },
-    Runtime { message: str },
-    Interrupted { sig: std.sys.Signal },
-}
-
 @derive(Copy, std.Eq)
 priv enum UiEnvKind {
     Base,
     Metal,
-    Adb,
 }
 
-/// Validate `pkg/ui` shaders, build the macOS Metal library, and run Android UI checks.
+/// Validate `pkg/ui` shaders and build the macOS Metal library.
 @derive(cli.Command)
 @cli.Command(
     name: "blood-dev ui",
-    about: "Validate pkg/ui shaders, build the macOS Metal library, and run Android UI checks",
+    about: "Validate pkg/ui shaders and build the macOS Metal library",
 )
 priv enum UiCommand {
     /// Verify shader ABI/clip parity across Metal, WGSL, and HLSL, plus embedded shader artifacts.
@@ -76,31 +59,6 @@ priv enum UiCommand {
         )
         dir: Option<str>,
     },
-    /// Send Shift+Tab and append `Q` on an Android emulator, then assert `StudioQ` is focused.
-    @cli.Command(help: "Verify reverse-Tab focus and text input on ANDROID_SERIAL via adb")
-    AndroidReverseTab,
-    /// Compare 1080x2400 Android screencap swatches via ImageMagick (`magick`).
-    @cli.Command(help: "Compare 1080x2400 Android blending screencap swatches via magick")
-    AndroidBlending {
-        @cli.Command(positional: true, value_name: "ENCODED", help: "sRGB-encoded screencap PNG")
-        encoded: str,
-        @cli.Command(
-            positional: true,
-            value_name: "LINEAR",
-            help: "Optional linear-light screencap PNG",
-        )
-        linear: Option<str>,
-    },
-    /// Verify `surf-<mode>.txt` format/z-order logs and `surf-<mode>.png` backdrop pixels.
-    @cli.Command(help: "Verify Android surface-mode logs and screencaps in DIR via magick")
-    AndroidSurfaceModes {
-        @cli.Command(
-            positional: true,
-            value_name: "DIR",
-            help: "Directory holding surf-<mode>.{png,txt}",
-        )
-        dir: str,
-    },
 }
 
 /// Prints `text` to stderr line by line with terminal-hazard scalars escaped on each line.
@@ -110,56 +68,8 @@ priv fn ui_eprintln_escaped(text: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn ui_open_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { UiError } {
-    open_interrupt_signals() catch {
-        std.sys.IoError { kind, .. } => fail .Runtime {
-            message: "cannot watch interrupt signals: $kind",
-        },
-    }
-}
-
-priv fn ui_check_signal(watch: std.sys.SignalWatcher) needs { std.sys.Signals } fails { UiError } {
-    let got = std.sys.Signals.try_recv(watch) catch {
-        std.sys.IoError { kind, .. } => fail .Runtime {
-            message: "cannot poll interrupt signals: $kind",
-        },
-    }
-    if got is .Some(sig) {
-        fail .Interrupted { sig }
-    }
-}
-
-/// Reads optional env var `name`, treating empty as unset while rejecting NUL and non-UTF-8.
-priv fn ui_opt_env_str(name: str) -> Option<str> needs { std.sys.Env } fails { UiError } {
-    iu_opt_env_path(std.sys.Env.var_bytes(name), name) catch {
-        d => fail .Usage { message: d.msg },
-    }
-}
-
-/// Validates platform temp env vars as UTF-8 and creates a private `0o700` staging directory.
-priv fn ui_create_stage_dir(prefix: str) -> std.r#test.TempDir
-    needs { std.sys.Env, std.sys.Fs }
-    fails { UiError }
-{
-    if std.path.host_flavor() is .Windows {
-        for name in std.path.WIN_TEMP_VARS {
-            let _ = ui_opt_env_str(name)?
-        }
-    } else {
-        let _ = ui_opt_env_str("TMPDIR")?
-    }
-    std.r#test.TempDir.with_prefix(prefix) catch {
-        std.sys.IoError { kind: .Invalid, path } => fail .Usage {
-            message: "invalid temp directory (${bdev_escape_path(path)}): must be absolute",
-        },
-        std.sys.IoError { kind, path } => fail .Runtime {
-            message: "cannot create staging directory (${bdev_escape_path(path)}): $kind",
-        },
-    }
-}
-
 /// Creates a brand-new `0o600` regular file at `path` (`CreateNew` / `O_EXCL`) and writes `bytes`.
-priv fn ui_write_stage_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { UiError } {
+priv fn ui_write_stage_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ToolError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600u32) catch {
         std.sys.IoError { kind, .. } => fail .Runtime {
             message: "cannot create ${bdev_escape_path(path)}: $kind",
@@ -188,7 +98,7 @@ priv fn ui_write_stage_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails {
 /// Reads a regular file without following a trailing symlink, bounded to `max_bytes`.
 priv fn ui_read_bytes_nofollow(path: str, max_bytes: u64) -> std.bytes.Bytes
     needs { std.sys.Fs }
-    fails { UiError }
+    fails { ToolError }
 {
     std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) catch {
         std.sys.IoError { kind, .. } => fail .Runtime {
@@ -197,40 +107,10 @@ priv fn ui_read_bytes_nofollow(path: str, max_bytes: u64) -> std.bytes.Bytes
     }
 }
 
-/// Reads a regular UTF-8 file without following a trailing symlink, bounded to `max_bytes`.
-priv fn ui_read_utf8_nofollow(path: str, max_bytes: u64) -> str
-    needs { std.sys.Fs }
-    fails { UiError }
-{
-    bdev_read_regular_utf8_nofollow(path, max_bytes) catch {
-        BdevReadUtf8Error.Io { kind } => fail .Runtime {
-            message: "cannot read ${bdev_escape_path(path)}: $kind",
-        },
-        BdevReadUtf8Error.NotUtf8 { bytes_read } => fail .Runtime {
-            message: "${bdev_escape_path(path)} is not valid UTF-8 ($bytes_read bytes)",
-        },
-    }
-}
-
-/// Rejects an existing symlink, directory, or special file before an atomic replacement.
-priv fn ui_require_regular_or_absent(path: str) needs { std.sys.Fs } fails { UiError } {
-    match try std.sys.Fs.lstat(path) {
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
-        .Ok(st) => if !(st.kind is .File) {
-            fail .Runtime {
-                message: "refusing to overwrite non-regular file: ${bdev_escape_path(path)}",
-            }
-        },
-        .Err(std.sys.IoError { kind, .. }) => fail .Runtime {
-            message: "cannot stat ${bdev_escape_path(path)}: $kind",
-        },
-    }
-}
-
 /// Resolves an existing directory argument (rejecting empty and NUL-containing strings).
 priv fn ui_resolve_existing_dir(raw: str, label: str) -> str
     needs { std.sys.Fs }
-    fails { UiError }
+    fails { ToolError }
 {
     if raw.is_empty() {
         fail .Usage { message: "$label must not be empty" }
@@ -257,7 +137,7 @@ priv fn ui_resolve_existing_dir(raw: str, label: str) -> str
 /// Resolves `--dir` when supplied, or locates `<repo>/<repo_rel>` from the current directory.
 priv fn ui_resolve_target_dir(explicit: Option<str>, repo_rel: str) -> str
     needs { std.sys.Fs }
-    fails { UiError }
+    fails { ToolError }
 {
     if explicit is .Some(raw) {
         return ui_resolve_existing_dir(raw, "--dir")?
@@ -275,44 +155,6 @@ priv fn ui_resolve_target_dir(explicit: Option<str>, repo_rel: str) -> str
     ui_resolve_existing_dir(std.path.join(repo, repo_rel), repo_rel)?
 }
 
-priv fn ui_which_mode() -> std.sys.WhichMode {
-    if std.os.windows() { .BinaryOnly } else { .AllowScripts }
-}
-
-/// Resolves a bare tool name via `PATH` or an explicit path to an absolute executable path,
-/// keeping the final component un-collapsed so multi-call symlinked binaries keep `argv[0]`.
-priv fn ui_resolve_tool(spec: str, label: str) -> str
-    needs { std.sys.Env, std.sys.Fs }
-    fails { UiError }
-{
-    let flavor = std.path.host_flavor()
-    let has_sep = spec.contains("/") || (flavor is .Windows && spec.contains("\\"))
-    let found = std.sys.which(spec, ui_which_mode()) ?? {
-        let why = if has_sep { "not found or not executable" } else { "not found on PATH" }
-        fail .Runtime { message: "$label $why: ${bdev_escape_path(spec)}" }
-    }
-    if !has_sep {
-        if !std.path.is_abs_in(flavor, found) {
-            fail .Runtime {
-                message: "$label resolved to a non-absolute path: ${bdev_escape_path(found)}",
-            }
-        }
-        return found
-    }
-    let base = std.path.file_name_in(flavor, found) ?? fail .Runtime {
-        message: "$label not found: ${bdev_escape_path(spec)}",
-    }
-    let fallback = if std.path.is_abs_in(flavor, found) { "/" } else { "." }
-    let parent_raw = std.path.parent_in(flavor, found) ?? fallback
-    let parent = if parent_raw.is_empty() { "." } else { parent_raw }
-    let dir_phys = std.sys.Fs.resolve(parent) catch {
-        std.sys.IoError { kind, .. } => fail .Runtime {
-            message: "cannot resolve $label directory (${bdev_escape_path(parent)}): $kind",
-        },
-    }
-    std.path.join_in(flavor, dir_phys, base)
-}
-
 priv fn ui_env_matches_any(entry: str, keys: [str], casing: EnvCase) -> bool {
     for k in keys {
         if env_entry_matches_key(entry, k, casing) { return true }
@@ -321,40 +163,35 @@ priv fn ui_env_matches_any(entry: str, keys: [str], casing: EnvCase) -> bool {
 }
 
 /// Builds a scrubbed allowlist child environment from `base`, forcing `LC_ALL=C` and `NO_COLOR=1`
-/// and optionally pinning `TMPDIR`/`TMP`/`TEMP` to a private staging directory.
+/// and pinning `TMPDIR`/`TMP`/`TEMP` to `stage_dir`.
 priv fn ui_child_env_from(
     base: [str],
     kind: UiEnvKind,
-    tmp_override: Option<str>,
+    stage_dir: str,
     casing: EnvCase,
 ) -> Vec<str> {
     let out: Vec<str> = Vec.new()
-    let keep_tmp = tmp_override is .None
     for entry in base {
         let keep = ui_env_matches_any(entry, UI_ENV_BASE_KEYS, casing)
-            || (keep_tmp && ui_env_matches_any(entry, UI_ENV_TEMP_KEYS, casing))
             || match kind {
                 .Base => false,
                 .Metal => ui_env_matches_any(entry, UI_ENV_METAL_KEYS, casing),
-                .Adb => ui_env_matches_any(entry, UI_ENV_ADB_KEYS, casing),
             }
         if keep {
             out.push(entry.clone())
         }
     }
-    if tmp_override is .Some(dir) {
-        for k in UI_ENV_TEMP_KEYS {
-            out.push("${k}=${dir}")
-        }
+    for k in UI_ENV_TEMP_KEYS {
+        out.push("${k}=${stage_dir}")
     }
     out.push("LC_ALL=C")
     out.push("NO_COLOR=1")
     out
 }
 
-priv fn ui_child_env(kind: UiEnvKind, tmp_override: Option<str>) -> Vec<str> needs { std.sys.Env } {
+priv fn ui_child_env(kind: UiEnvKind, stage_dir: str) -> Vec<str> needs { std.sys.Env } {
     let base = bdev_inherited_env()
-    ui_child_env_from(base.view_of(), kind, tmp_override, host_env_case())
+    ui_child_env_from(base.view_of(), kind, stage_dir, host_env_case())
 }
 
 /// Runs `program` with bounded output capture and polls `watch` before and after exit.
@@ -365,10 +202,10 @@ priv fn ui_exec_bounded(
     env: [str],
     max_bytes: u64,
     watch: std.sys.SignalWatcher,
-) -> CiBytesRun needs { std.sys.Process, std.sys.Signals } fails { UiError } {
-    ui_check_signal(watch)?
+) -> CiBytesRun needs { std.sys.Process, std.sys.Signals } fails { ToolError } {
+    check_signal(watch)?
     let run = ci_exec_bytes_bounded(program, args, cwd, .Some(env), .Some(max_bytes))
-    ui_check_signal(watch)?
+    check_signal(watch)?
     run
 }
 
@@ -381,13 +218,13 @@ priv fn ui_exec_checked(
     env: [str],
     max_bytes: u64,
     watch: std.sys.SignalWatcher,
-) -> Vec<u8> needs { std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { UiError } {
+) -> Vec<u8> needs { std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { ToolError } {
     let run = ui_exec_bounded(program, args, cwd, env, max_bytes, watch)?
     if !run.spawned {
         fail .Runtime { message: "$label failed to start: ${bdev_escape_diag(run.stderr)}" }
     }
     if run.truncated {
-        fail .Runtime { message: "$label output exceeded $max_bytes bytes or timed out" }
+        fail .Runtime { message: "$label output exceeded $max_bytes bytes" }
     }
     if run.code != 0u64 {
         if !run.stderr.is_empty() {
@@ -422,20 +259,17 @@ priv fn ui_dispatch(args: [str]) -> u8
                 let mode: UiMetallibMode = if check { .Check } else { .Build }
                 ui_run_build_metallib(mode, dir)?
             },
-            .AndroidReverseTab => ui_run_android_reverse_tab()?,
-            .AndroidBlending { encoded, linear } => ui_run_android_blending(encoded, linear)?,
-            .AndroidSurfaceModes { dir } => ui_run_android_surface_modes(dir)?,
         }
     } catch {
-        UiError.Usage { message } => {
+        ToolError.Usage { message } => {
             std.sys.Stdio.eprintln("$UI_PROG: ${bdev_escape_diag(message)}")
             2u8
         },
-        UiError.Runtime { message } => {
+        ToolError.Runtime { message } => {
             std.sys.Stdio.eprintln("$UI_PROG: ${bdev_escape_diag(message)}")
             1u8
         },
-        UiError.Interrupted { sig } => signal_exit_code(sig),
+        ToolError.Interrupted { sig } => signal_exit_code(sig),
     }
 }
 

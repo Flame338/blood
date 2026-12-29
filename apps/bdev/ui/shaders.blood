@@ -18,16 +18,18 @@
 /// stay in lockstep and are gated here.
 namespace bdev
 
+priv const UI_MAC_DIR: str = "mac"
+priv const UI_WIN_DIR: str = "win"
 priv const UI_WGSL_REL: str = "linux/shaders.wgsl.inc"
-priv const UI_MSL_REL: str = "mac/shaders.metal.inc"
-priv const UI_MSL_TYPES_REL: str = "mac/ui_types.metal.inc"
 priv const UI_HLSL_REL: str = "win/shaders.hlsl"
-priv const UI_CLIPS_H_REL: str = "ui_clips.h"
+/// Generated DXIL header read by `win/build-dxil.sh --check`.
+priv const UI_DXIL_HDR_REL: str = "win/shaders_dxil.inc"
 priv const UI_DXIL_SCRIPT_REL: str = "win/build-dxil.sh"
-priv const UI_METALLIB_FILE: str = "shaders.metallib"
-priv const UI_METALLIB_HDR_FILE: str = "shaders_metallib.inc"
+priv const UI_CLIPS_H_REL: str = "ui_clips.h"
 priv const UI_MSL_TYPES_FILE: str = "ui_types.metal.inc"
 priv const UI_MSL_FILE: str = "shaders.metal.inc"
+priv const UI_METALLIB_FILE: str = "shaders.metallib"
+priv const UI_METALLIB_HDR_FILE: str = "shaders_metallib.inc"
 
 priv const UI_STALE_METALLIB_MSG: str = "Stale Metal library: run blood-dev ui build-metallib"
 
@@ -40,19 +42,6 @@ priv const UI_MAX_METALLIB_HDR_BYTES: u64 = 1024u64 * 1024u64
 /// - WGSL:  def + quad_fs + vibrancy_fs + glyph_fs + stroke_fs + image_fs + tri_fs = 7
 /// - HLSL:  def + quad_fs + vibrancy_fs + tri_fs + glyph_fs + stroke_fs + image_fs = 7
 priv const UI_MIN_CLIP_COVERAGE_LINES: u64 = 7u64
-
-/// `pkg/ui/`-relative files whose changes must re-run `apps/bdev/ui/ui_tests.blood` in CI.
-priv const UI_SHADER_INPUT_RELS: [str; 9] = [
-    "linux/shaders.wgsl.inc",
-    "mac/shaders.metal.inc",
-    "mac/ui_types.metal.inc",
-    "mac/shaders.metallib",
-    "mac/shaders_metallib.inc",
-    "win/shaders.hlsl",
-    "win/shaders_dxil.inc",
-    "win/build-dxil.sh",
-    "ui_clips.h",
-]
 
 /// Shared rounded-rect SDF `clip_coverage` and sharp AABB fast-path tokens in all three shaders.
 priv const UI_SHARED_SHADER_NEEDLES: [str; 10] = [
@@ -81,15 +70,25 @@ priv enum UiMetallibMode {
     Check,
 }
 
-/// Whether repo-relative `path` is one of the `pkg/ui` shader parity or manifest inputs.
+/// Whether repo-relative `path` is one of the `pkg/ui` shader parity or manifest inputs,
+/// derived directly from the path constants used by the checker and builder.
 priv fn ui_is_shader_input(path: str) -> bool {
     let prefix = "pkg/ui/"
     if !path.starts_with(prefix) { return false }
     let rel = path[prefix.len()..path.len()]
-    for item in UI_SHADER_INPUT_RELS {
-        if rel == item { return true }
+    let mac_prefix = "${UI_MAC_DIR}/"
+    if rel.starts_with(mac_prefix) {
+        let name = rel[mac_prefix.len()..rel.len()]
+        return name == UI_MSL_TYPES_FILE
+            || name == UI_MSL_FILE
+            || name == UI_METALLIB_FILE
+            || name == UI_METALLIB_HDR_FILE
     }
-    false
+    rel == UI_WGSL_REL
+        || rel == UI_HLSL_REL
+        || rel == UI_DXIL_HDR_REL
+        || rel == UI_DXIL_SCRIPT_REL
+        || rel == UI_CLIPS_H_REL
 }
 
 /// Renders `shaders_metallib.inc` from concatenated MSL source bytes and compiled metallib bytes.
@@ -112,7 +111,7 @@ priv fn ui_metallib_manifest(msl_bytes: [u8], lib_bytes: [u8]) -> str {
 }
 
 /// Reads and concatenates `ui_types.metal.inc` and `shaders.metal.inc` without following symlinks.
-priv fn ui_read_msl_concat(mac_dir: str) -> Vec<u8> needs { std.sys.Fs } fails { UiError } {
+priv fn ui_read_msl_concat(mac_dir: str) -> Vec<u8> needs { std.sys.Fs } fails { ToolError } {
     let types_path = std.path.join(mac_dir, UI_MSL_TYPES_FILE)
     let types = ui_read_bytes_nofollow(types_path, UI_MAX_SHADER_BYTES)?
     let body = ui_read_bytes_nofollow(std.path.join(mac_dir, UI_MSL_FILE), UI_MAX_SHADER_BYTES)?
@@ -147,8 +146,8 @@ priv fn ui_check_metallib(mac_dir: str) -> Result<(), str> needs { std.sys.Fs } 
         },
     }
     let msl = try { ui_read_msl_concat(mac_dir)? } catch {
-        UiError.Usage { message } | UiError.Runtime { message } => return .Err(message),
-        UiError.Interrupted { .. } => return .Err("interrupted"),
+        ToolError.Usage { message } | ToolError.Runtime { message } => return .Err(message),
+        ToolError.Interrupted { .. } => return .Err("interrupted"),
     }
     let hdr_path = std.path.join(mac_dir, UI_METALLIB_HDR_FILE)
     let hdr_bytes = match ui_read_metallib_artifact(hdr_path, UI_MAX_METALLIB_HDR_BYTES) {
@@ -167,9 +166,9 @@ priv fn ui_check_metallib(mac_dir: str) -> Result<(), str> needs { std.sys.Fs } 
 
 priv fn ui_run_build_metallib(mode: UiMetallibMode, dir_arg: Option<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
-    fails { UiError }
+    fails { ToolError }
 {
-    let mac_dir = ui_resolve_target_dir(dir_arg, "pkg/ui/mac")?
+    let mac_dir = ui_resolve_target_dir(dir_arg, "pkg/ui/${UI_MAC_DIR}")?
     if mode is .Check {
         return match ui_check_metallib(mac_dir) {
             .Ok(()) => 0u8,
@@ -182,14 +181,15 @@ priv fn ui_run_build_metallib(mode: UiMetallibMode, dir_arg: Option<str>) -> u8
 
     let dst_lib = std.path.join(mac_dir, UI_METALLIB_FILE)
     let dst_hdr = std.path.join(mac_dir, UI_METALLIB_HDR_FILE)
-    ui_require_regular_or_absent(dst_lib)?
-    ui_require_regular_or_absent(dst_hdr)?
+    require_regular_or_absent(dst_lib)?
+    require_regular_or_absent(dst_hdr)?
     let msl = ui_read_msl_concat(mac_dir)?
-    let xcrun = ui_resolve_tool("xcrun", "xcrun")?
+    let xcrun = resolve_tool("xcrun", "xcrun", std.path.host_flavor(), .BinaryOnly)?
+    let tmp_root = resolve_tmp_root()?
 
-    let watch = ui_open_signals()?
+    let watch = open_signals()?
     defer { std.sys.Signals.close(move watch) ?? () }
-    let stage_td = ui_create_stage_dir("bdev-ui-metal")?
+    let stage_td = create_stage_dir(tmp_root, "bdev-ui-metal")?
     defer stage_td.close_quiet()
     let stage = stage_td.path()
 
@@ -198,7 +198,7 @@ priv fn ui_run_build_metallib(mode: UiMetallibMode, dir_arg: Option<str>) -> u8
     let out_lib = std.path.join(stage, UI_METALLIB_FILE)
     ui_write_stage_file(src_metal, msl.view_of())?
 
-    let env = ui_child_env(.Metal, .Some(stage.clone()))
+    let env = ui_child_env(.Metal, stage)
     // MTLMathModeSafe retains the default fast math functions. -fno-fast-math
     // also changes those functions, shifting rounded-edge coverage on live reload.
     let _ = ui_exec_checked(
@@ -238,21 +238,13 @@ priv fn ui_run_build_metallib(mode: UiMetallibMode, dir_arg: Option<str>) -> u8
         fail .Runtime { message: "xcrun metallib produced an empty ${UI_METALLIB_FILE}" }
     }
     let manifest = ui_metallib_manifest(msl.view_of(), lib_bytes.view_of())
-    ui_require_regular_or_absent(dst_lib)?
-    ui_require_regular_or_absent(dst_hdr)?
-    ui_check_signal(watch)?
-    // Publish both outputs back-to-back without polling between them so a signal does not split
-    // the library from its manifest.
-    std.sys.Fs.write_atomic(dst_lib, lib_bytes.view_of()) catch {
-        std.sys.IoError { kind, .. } => fail .Runtime {
-            message: "cannot write ${bdev_escape_path(dst_lib)}: $kind",
-        },
-    }
-    std.sys.Fs.write_atomic(dst_hdr, manifest) catch {
-        std.sys.IoError { kind, .. } => fail .Runtime {
-            message: "cannot write ${bdev_escape_path(dst_hdr)}: $kind",
-        },
-    }
+    require_regular_or_absent(dst_lib)?
+    require_regular_or_absent(dst_hdr)?
+    check_signal(watch)?
+    // Publish both outputs back-to-back without polling between them. The two renames are not
+    // jointly transactional; if the second write fails, the next --check reports the mismatch.
+    write_regular_atomic(dst_lib, lib_bytes.view_of())?
+    write_regular_atomic(dst_hdr, manifest)?
     0u8
 }
 
@@ -288,13 +280,17 @@ priv fn ui_read_shader_opt(ui_dir: str, rel: str, mut errs: Vec<str>) -> Option<
 {
     let path = std.path.join(ui_dir, rel)
     try {
-        .Some(ui_read_utf8_nofollow(path, UI_MAX_SHADER_BYTES)?)
+        .Some(bdev_read_regular_utf8_nofollow(path, UI_MAX_SHADER_BYTES)?)
     } catch {
-        UiError.Usage { message } | UiError.Runtime { message } => {
-            errs.push("shader-parity: ${message}")
+        BdevReadUtf8Error.Io { kind } => {
+            errs.push("shader-parity: cannot read ${bdev_escape_path(path)}: $kind")
             .None
         },
-        UiError.Interrupted { .. } => .None,
+        BdevReadUtf8Error.NotUtf8 { bytes_read } => {
+            let shown = bdev_escape_path(path)
+            errs.push("shader-parity: ${shown} is not valid UTF-8 ($bytes_read bytes)")
+            .None
+        },
     }
 }
 
@@ -304,20 +300,22 @@ priv fn ui_read_shader_opt(ui_dir: str, rel: str, mut errs: Vec<str>) -> Option<
 priv fn ui_check_shader_parity_files(ui_dir: str, mut errs: Vec<str>) -> Option<str>
     needs { std.sys.Fs }
 {
-    let msl_types = ui_read_shader_opt(ui_dir, UI_MSL_TYPES_REL, mut errs)
-    let msl = ui_read_shader_opt(ui_dir, UI_MSL_REL, mut errs)
+    let msl_types_rel = "${UI_MAC_DIR}/${UI_MSL_TYPES_FILE}"
+    let msl_rel = "${UI_MAC_DIR}/${UI_MSL_FILE}"
+    let msl_types = ui_read_shader_opt(ui_dir, msl_types_rel, mut errs)
+    let msl = ui_read_shader_opt(ui_dir, msl_rel, mut errs)
     let wgsl = ui_read_shader_opt(ui_dir, UI_WGSL_REL, mut errs)
     let hlsl = ui_read_shader_opt(ui_dir, UI_HLSL_REL, mut errs)
     let clips_h = ui_read_shader_opt(ui_dir, UI_CLIPS_H_REL, mut errs)
 
     if msl_types is .Some(t) {
         let needles = ["struct ClipRect {", "static_assert(sizeof(ClipRect) == 32,"]
-        ui_need_all(UI_MSL_TYPES_REL, t, needles, mut errs)
+        ui_need_all(msl_types_rel, t, needles, mut errs)
     }
     if msl is .Some(t) {
-        ui_need_all(UI_MSL_REL, t, ["device const ClipRect *clips", "16384u"], mut errs)
-        ui_need_all(UI_MSL_REL, t, UI_SHARED_SHADER_NEEDLES, mut errs)
-        ui_need_clip_calls(UI_MSL_REL, t, mut errs)
+        ui_need_all(msl_rel, t, ["device const ClipRect *clips", "16384u"], mut errs)
+        ui_need_all(msl_rel, t, UI_SHARED_SHADER_NEEDLES, mut errs)
+        ui_need_clip_calls(msl_rel, t, mut errs)
     }
     if wgsl is .Some(t) {
         let needles = [
@@ -345,25 +343,25 @@ priv fn ui_check_shader_parity_files(ui_dir: str, mut errs: Vec<str>) -> Option<
 /// `PATH` and then `$HOME/.cargo/bin/naga` when `HOME` is an absolute path.
 priv fn ui_find_naga() -> Result<Option<str>, str>
     needs { std.sys.Env, std.sys.Fs }
-    fails { UiError }
+    fails { ToolError }
 {
-    if ui_opt_env_str("NAGA")? is .Some(spec) {
-        return try { .Ok(.Some(ui_resolve_tool(spec, "NAGA")?)) } catch {
-            UiError.Usage { message } | UiError.Runtime { message } => .Err(message),
-            UiError.Interrupted { sig } => fail .Interrupted { sig },
+    let flavor = std.path.host_flavor()
+    if opt_env_str("NAGA")? is .Some(spec) {
+        return try { .Ok(.Some(resolve_tool(spec, "NAGA", flavor, .BinaryOnly)?)) } catch {
+            ToolError.Usage { message } | ToolError.Runtime { message } => .Err(message),
+            ToolError.Interrupted { sig } => fail .Interrupted { sig },
         }
     }
-    let flavor = std.path.host_flavor()
-    if std.sys.which("naga", ui_which_mode()) is .Some(found) {
+    if std.sys.which_for(flavor, "naga", .BinaryOnly) is .Some(found) {
         if std.path.is_abs_in(flavor, found) { return .Ok(.Some(found)) }
         return .Err("naga resolved to a non-absolute path: ${bdev_escape_path(found)}")
     }
-    if ui_opt_env_str("HOME")? is .Some(home) && std.path.is_abs_in(flavor, home) {
+    if opt_env_str("HOME")? is .Some(home) && std.path.is_abs_in(flavor, home) {
         let cand = std.path.join_in(flavor, home, ".cargo/bin/naga")
-        if std.sys.which(cand, ui_which_mode()) is .Some(_) {
-            return try { .Ok(.Some(ui_resolve_tool(cand, "naga")?)) } catch {
-                UiError.Usage { message } | UiError.Runtime { message } => .Err(message),
-                UiError.Interrupted { sig } => fail .Interrupted { sig },
+        if std.sys.which_for(flavor, cand, .BinaryOnly) is .Some(_) {
+            return try { .Ok(.Some(resolve_tool(cand, "naga", flavor, .BinaryOnly)?)) } catch {
+                ToolError.Usage { message } | ToolError.Runtime { message } => .Err(message),
+                ToolError.Interrupted { sig } => fail .Interrupted { sig },
             }
         }
     }
@@ -378,9 +376,9 @@ priv fn ui_check_dxil_script(
     mut errs: Vec<str>,
 )
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
-    fails { UiError }
+    fails { ToolError }
 {
-    let win_dir = std.path.join(ui_dir, "win")
+    let win_dir = std.path.join(ui_dir, UI_WIN_DIR)
     let win_st = match try std.sys.Fs.lstat(win_dir) {
         .Ok(st) => st,
         .Err(std.sys.IoError { kind, .. }) => {
@@ -404,12 +402,12 @@ priv fn ui_check_dxil_script(
         errs.push("shader-parity: ${bdev_escape_path(script_path)} is not a regular file")
         return
     }
-    let sh_bin = try { ui_resolve_tool("sh", "sh")? } catch {
-        UiError.Usage { message } | UiError.Runtime { message } => {
+    let sh_bin = try { resolve_tool("sh", "sh", std.path.host_flavor(), .BinaryOnly)? } catch {
+        ToolError.Usage { message } | ToolError.Runtime { message } => {
             errs.push("shader-parity: ${message}")
             return
         },
-        UiError.Interrupted { sig } => fail .Interrupted { sig },
+        ToolError.Interrupted { sig } => fail .Interrupted { sig },
     }
     let run = ui_exec_bounded(
         sh_bin,
@@ -433,22 +431,23 @@ priv fn ui_check_dxil_script(
 
 priv fn ui_run_check_shaders(dir_arg: Option<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
-    fails { UiError }
+    fails { ToolError }
 {
     let ui_dir = ui_resolve_target_dir(dir_arg, "pkg/ui")?
     let errs: Vec<str> = []
     let wgsl_opt = ui_check_shader_parity_files(ui_dir, mut errs)
 
-    if ui_check_metallib(std.path.join(ui_dir, "mac")) is .Err(msg) {
+    if ui_check_metallib(std.path.join(ui_dir, UI_MAC_DIR)) is .Err(msg) {
         errs.push(msg)
     }
 
-    let watch = ui_open_signals()?
+    let tmp_root = resolve_tmp_root()?
+    let watch = open_signals()?
     defer { std.sys.Signals.close(move watch) ?? () }
-    let stage_td = ui_create_stage_dir("bdev-ui-shaders")?
+    let stage_td = create_stage_dir(tmp_root, "bdev-ui-shaders")?
     defer stage_td.close_quiet()
     let stage = stage_td.path()
-    let env = ui_child_env(.Base, .Some(stage.clone()))
+    let env = ui_child_env(.Base, stage)
 
     ui_check_dxil_script(ui_dir, env.view_of(), watch, mut errs)?
 

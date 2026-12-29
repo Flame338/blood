@@ -1,5 +1,5 @@
-/// Tests for `blood-dev ui` (shader parity, metallib manifest/build, Android helpers,
-/// environment scrubbing, CLI dispatch, and `ci_pkg_select_targets` wiring).
+/// Tests for `blood-dev ui` (shader parity, metallib manifest/build, environment scrubbing,
+/// CLI dispatch, and `ci_pkg_select_targets` wiring).
 namespace bdev
 
 priv fn ui_test_find_pkg_ui() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
@@ -13,17 +13,6 @@ priv fn ui_test_find_pkg_ui() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
         if bench_is_dir(p) { return .Some(p) }
     }
     .None
-}
-
-/// Minimal 24-byte PNG signature + `IHDR` prefix with the given `(w, h)` for stub-`magick` tests.
-priv fn ui_test_png_header(w: u32, h: u32) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(24u64)
-    out.push_bytes(UI_PNG_SIG)
-    out.push_u32_be(13u32)
-    out.push_bytes(b"IHDR")
-    out.push_u32_be(w)
-    out.push_u32_be(h)
-    out
 }
 
 priv fn ui_test_write_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -44,9 +33,10 @@ priv fn ui_test_make_shader_body(extra: str) -> str {
 }
 
 priv fn ui_test_make_ui_fixture(ui_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mac_dir = std.path.join(ui_dir, UI_MAC_DIR)
     std.sys.Fs.make_dir_all(std.path.join(ui_dir, "linux"))?
-    std.sys.Fs.make_dir_all(std.path.join(ui_dir, "mac"))?
-    std.sys.Fs.make_dir_all(std.path.join(ui_dir, "win"))?
+    std.sys.Fs.make_dir_all(mac_dir)?
+    std.sys.Fs.make_dir_all(std.path.join(ui_dir, UI_WIN_DIR))?
     let types = "struct ClipRect {\nstatic_assert(sizeof(ClipRect) == 32, \"ok\");\n"
     let msl = ui_test_make_shader_body("device const ClipRect *clips\n16384u")
     let wgsl = ui_test_make_shader_body(
@@ -57,16 +47,16 @@ priv fn ui_test_make_ui_fixture(ui_dir: str) needs { std.sys.Fs } fails { std.sy
     )
     let clips = std.text.with_capacity(128u64)
     for n in UI_CLIPS_H_NEEDLES { clips.push(n); clips.push("\n") }
-    ui_test_write_bytes(std.path.join(ui_dir, UI_MSL_TYPES_REL), types)?
-    ui_test_write_bytes(std.path.join(ui_dir, UI_MSL_REL), msl)?
+    ui_test_write_bytes(std.path.join(mac_dir, UI_MSL_TYPES_FILE), types)?
+    ui_test_write_bytes(std.path.join(mac_dir, UI_MSL_FILE), msl)?
     ui_test_write_bytes(std.path.join(ui_dir, UI_WGSL_REL), wgsl)?
     ui_test_write_bytes(std.path.join(ui_dir, UI_HLSL_REL), hlsl)?
     ui_test_write_bytes(std.path.join(ui_dir, UI_CLIPS_H_REL), clips)?
     let lib_bytes: [u8] = b"MTLB-TEST"
     let concat = "${types}${msl}"
     let manifest = ui_metallib_manifest(concat, lib_bytes)
-    ui_test_write_bytes(std.path.join(ui_dir, "mac/shaders.metallib"), lib_bytes)?
-    ui_test_write_bytes(std.path.join(ui_dir, "mac/shaders_metallib.inc"), manifest)?
+    ui_test_write_bytes(std.path.join(mac_dir, UI_METALLIB_FILE), lib_bytes)?
+    ui_test_write_bytes(std.path.join(mac_dir, UI_METALLIB_HDR_FILE), manifest)?
     ui_test_write_bytes(std.path.join(ui_dir, UI_DXIL_SCRIPT_REL), "#!/bin/sh\nexit 0\n")?
 }
 
@@ -88,7 +78,7 @@ test "ui: live pkg/ui metallib manifest and shader parity match" {
             assert std.sys.Env.var("BDEV_REPO_ROOT") is .None && !kr_in_full_repo_checkout()
             return
         }
-        let mac_dir = std.path.join(ui_dir, "mac")
+        let mac_dir = std.path.join(ui_dir, UI_MAC_DIR)
         assert ui_check_metallib(mac_dir) is .Ok(())
         let errs: Vec<str> = []
         assert ui_check_shader_parity_files(ui_dir, mut errs) is .Some(_)
@@ -107,72 +97,53 @@ test "ui: live pkg/ui metallib manifest and shader parity match" {
 }
 
 test "ui: child env allowlist, CLI escaping, broken pipe, and signal exit" {
-    let base: [str; 12] = [
+    let base: [str; 10] = [
         "PATH=/usr/bin:/bin",
         "HOME=/h",
         "TMPDIR=/old-tmp",
         "DEVELOPER_DIR=/Xcode.app",
-        "ADB_SERVER_SOCKET=tcp:localhost:5037",
-        "ANDROID_SERIAL=emulator-5554",
+        "SDKROOT=/sdk",
         "SECRET_TOKEN=nope",
         "LD_PRELOAD=/evil.so",
         "DYLD_INSERT_LIBRARIES=/evil.dylib",
-        "MAGICK_CONFIGURE_PATH=/evil",
         "CDPATH=/evil",
         "BLOOD_DB=/evil",
     ]
-    let e_base = ui_child_env_from(base, .Base, .Some("/stage"), .Sensitive)
+    let e_base = ui_child_env_from(base, .Base, "/stage", .Sensitive)
     assert e_base.contains("PATH=/usr/bin:/bin") && e_base.contains("HOME=/h")
     assert e_base.contains("TMPDIR=/stage") && e_base.contains("TMP=/stage")
     assert e_base.contains("TEMP=/stage") && !e_base.contains("TMPDIR=/old-tmp")
     assert e_base.contains("LC_ALL=C") && e_base.contains("NO_COLOR=1")
-    assert !e_base.contains("DEVELOPER_DIR=/Xcode.app")
-    assert !e_base.contains("ADB_SERVER_SOCKET=tcp:localhost:5037")
+    assert !e_base.contains("DEVELOPER_DIR=/Xcode.app") && !e_base.contains("SDKROOT=/sdk")
     assert !e_base.contains("SECRET_TOKEN=nope") && !e_base.contains("LD_PRELOAD=/evil.so")
     assert !e_base.contains("DYLD_INSERT_LIBRARIES=/evil.dylib")
-    assert !e_base.contains("MAGICK_CONFIGURE_PATH=/evil")
     assert !e_base.contains("CDPATH=/evil") && !e_base.contains("BLOOD_DB=/evil")
 
-    let e_metal = ui_child_env_from(base, .Metal, .Some("/stage"), .Sensitive)
-    assert e_metal.contains("DEVELOPER_DIR=/Xcode.app")
-    assert !e_metal.contains("ADB_SERVER_SOCKET=tcp:localhost:5037")
-
-    let e_adb = ui_child_env_from(base, .Adb, .None, .Sensitive)
-    assert e_adb.contains("ADB_SERVER_SOCKET=tcp:localhost:5037")
-    assert e_adb.contains("TMPDIR=/old-tmp")
-    assert !e_adb.contains("ANDROID_SERIAL=emulator-5554")
+    let e_metal = ui_child_env_from(base, .Metal, "/stage", .Sensitive)
+    assert e_metal.contains("DEVELOPER_DIR=/Xcode.app") && e_metal.contains("SDKROOT=/sdk")
+    assert !e_metal.contains("SECRET_TOKEN=nope")
 
     let e_win = ui_child_env_from(
         ["Path=C:\\Windows", "systemroot=C:\\Windows", "tmp=C:\\old", "secret=1"],
         .Base,
-        .Some("C:\\stage"),
+        "C:\\stage",
         .Insensitive,
     )
     assert e_win.contains("Path=C:\\Windows") && e_win.contains("systemroot=C:\\Windows")
     assert !e_win.contains("tmp=C:\\old") && !e_win.contains("secret=1")
     assert e_win.contains("TMP=C:\\stage")
 
-    // Pure helpers: line-based clip_coverage counting, channel tolerance, PNG header checks.
+    // Line-based clip_coverage counting (matches grep -Fc, not multiple hits on one line).
     let sample = "clip_coverage(a) clip_coverage(b)\nnone\nclip_coverage(c)"
     assert ui_count_matching_lines(sample, "clip_coverage(") == 2u64
-    assert ui_channel_near(0u8, 0u8) && ui_channel_near(0u8, 1u8) && !ui_channel_near(0u8, 2u8)
-    assert ui_channel_near(255u8, 254u8) && !ui_channel_near(255u8, 253u8)
-    let hdr = ui_test_png_header(1080u32, 2400u32)
-    assert (try ui_png_dims(hdr.view_of(), "a.png")) is .Ok((1080u32, 2400u32))
-    assert (try ui_png_dims(b"not a png", "a.png")) is .Err(_)
-    let zero_hdr = ui_test_png_header(0u32, 10u32)
-    assert (try ui_png_dims(zero_hdr.view_of(), "a.png")) is .Err(_)
 
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed } {
         let (h_rc, h_out, _) = ui_test_run_words(["ui", "--help"])
         assert h_rc == 0u8 && h_out.contains("check-shaders") && h_out.contains("build-metallib")
-        assert h_out.contains("android-reverse-tab") && h_out.contains("android-blending")
-        assert h_out.contains("android-surface-modes")
+        assert !h_out.contains("android-")
 
         let (e_rc, _, e_err) = ui_test_run_words(["ui", "check-shaders", "--dir", ""])
         assert e_rc == 2u8 && e_err.contains("--dir must not be empty")
-        let (p_rc, _, p_err) = ui_test_run_words(["ui", "android-blending", ""])
-        assert p_rc == 2u8 && p_err.contains("ENCODED must not be empty")
 
         let (b_rc, _, b_err) = ui_test_run_words(["ui", "bogus\x1b[31m"])
         assert b_rc == 2u8 && !b_err.contains("\x1b")
@@ -183,13 +154,13 @@ test "ui: child env allowlist, CLI escaping, broken pipe, and signal exit" {
         let (d_rc, _, d_err) = ui_test_run_words(["ui", "build-metallib", "--check"])
         assert d_rc == 2u8 && d_err.contains("pass --dir DIR") && !d_err.contains("--repo")
 
-        // Signal watcher reports 128 + SIGINT and never executes a child.
+        // Signal watcher reports 128 + SIGINT via shared ToolError.Interrupted.
         provide { std.sys.Signals.Test, std.sys.Stdio.Null } {
-            let watch = ui_open_signals()?
+            let watch = open_signals()?
             defer { std.sys.Signals.close(move watch) ?? () }
             std.sys.Signals.Test.inject(.Int)
-            let got = try ui_check_signal(watch)
-            assert got is .Err(UiError.Interrupted { sig: .Int })
+            let got = try check_signal(watch)
+            assert got is .Err(ToolError.Interrupted { sig: .Int })
             assert signal_exit_code(.Int) == 130u8
         }
     }
@@ -259,11 +230,11 @@ test "ui: build-metallib checks freshness, rejects symlinks, and builds via stub
             std.sys.Env.Test.set("DEVELOPER_DIR", "/FakeXcode")
             std.sys.Env.Test.set("SECRET_TOKEN", "top-secret")
 
-            // Build refuses to overwrite the symlinked shaders.metallib.
+            // Build refuses to overwrite the symlinked shaders.metallib (shared ToolError.Usage).
             let (rc_sym, _, err_sym) = ui_test_run_words(
                 ["ui", "build-metallib", "--dir", mac.clone()],
             )
-            assert rc_sym == 1u8 && err_sym.contains("non-regular file")
+            assert rc_sym == 2u8 && err_sym.contains("non-regular file")
             std.sys.Fs.remove(lib_path)?
 
             // Clean build succeeds and passes --check with empty PATH (no shasum/sha256sum).
@@ -371,230 +342,37 @@ test "ui: check-shaders reports FAILED, rejects symlinked dxil script, and handl
     }
 }
 
-test "ui: android-reverse-tab validates serial, parses XML, and runs stub adb" {
-    assert (try ui_validate_android_serial(.None)) is .Err(_)
-    assert (try ui_validate_android_serial(.Some(std.bytes.Bytes.new()))) is .Err(_)
-    assert (try ui_validate_android_serial(.Some(std.text.into_bytes("-s")))) is .Err(_)
-    assert (try ui_validate_android_serial(.Some(std.text.into_bytes("emu 1")))) is .Err(_)
-    assert (try ui_validate_android_serial(.Some(std.text.into_bytes("emu\x1b")))) is .Err(_)
-    let bad_utf = std.bytes.Bytes.new()
-    bad_utf.push_byte(0xffu8)
-    assert (try ui_validate_android_serial(.Some(bad_utf))) is .Err(_)
-    assert (try ui_validate_android_serial(.Some(std.text.into_bytes("emulator-5554"))))
-        is .Ok(s1) && s1 == "emulator-5554"
-    assert (try ui_validate_android_serial(.Some(std.text.into_bytes("[::1]:5555"))))
-        is .Ok(s2) && s2 == "[::1]:5555"
-
-    assert ui_check_reverse_tab_xml("<hierarchy><node focused=\"true\" text=\"StudioQ\"/>")
-        is .Err(e0) && e0 == "Expected </hierarchy> in uiautomator dump"
-    assert ui_check_reverse_tab_xml(
-        "<hierarchy></hierarchy><node focused=\"true\" text=\"StudioQ\"/>",
-    ) is .Err(_)
-    assert ui_check_reverse_tab_xml(
-        "<hierarchy><node2 focused=\"true\" text=\"StudioQ\"/></hierarchy>",
-    ) is .Err(_)
-    assert ui_check_reverse_tab_xml(
-        "<hierarchy><node unfocused=\"true\" text=\"StudioQ\"/></hierarchy>",
-    ) is .Err(_)
-    assert ui_check_reverse_tab_xml(
-        "<hierarchy><node focused=\"true\" mytext=\"StudioQ\"/></hierarchy>",
-    ) is .Err(_)
-    assert ui_check_reverse_tab_xml(
-        "<hierarchy><node focused=\"true\"/><node text=\"StudioQ\"/></hierarchy>",
-    ) is .Err(_)
-    assert ui_check_reverse_tab_xml(
-        "<hierarchy><node\n  text=\"StudioQ\"\n  focused=\"true\"/></hierarchy>UI hierchary dumped",
-    ) is .Ok(())
-
-    if std.os.windows() { return }
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
-        let td = std.r#test.TempDir.with_prefix("bdev-ui-adb-t")?
-        defer td.close_quiet()
-        let root = td.path()
-        let log = std.path.join(root, "adb.log")
-        let adb = std.path.join(root, "adb")
-        let qlog = std.os.shell_quote(log)
-        let src = "#!/bin/sh\nset -eu\n"
-        src.push("printf 'SOCK=%s SER=%s SEC=%s ARGS=%s\\n' ")
-        src.push("\"$${ADB_SERVER_SOCKET:-}\" \"$${ANDROID_SERIAL:-}\" ")
-        src.push("\"$${SECRET_TOKEN:-}\" \"$$*\" >> ${qlog}\n")
-        src.push("if [ \"$$3\" = 'exec-out' ]; then\n")
-        src.push("  printf '<hierarchy><node focused=\"true\" text=\"StudioQ\"/></hierarchy>\\n'\n")
-        src.push("fi\n")
-        assert ci_write_executable(adb, src) is .Ok(_)
-
-        let sys_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
-        provide { std.sys.Env.Test } {
-            std.sys.Env.Test.set("PATH", "${root}:${sys_path}")
-            let (rc_no, _, err_no) = ui_test_run_words(["ui", "android-reverse-tab"])
-            assert rc_no == 2u8 && err_no.contains("select the test emulator")
-
-            std.sys.Env.Test.set("ANDROID_SERIAL", "emulator-5554")
-            std.sys.Env.Test.set("ADB_SERVER_SOCKET", "tcp:127.0.0.1:5037")
-            std.sys.Env.Test.set("SECRET_TOKEN", "nope")
-            let (rc_ok, _, err_ok) = ui_test_run_words(["ui", "android-reverse-tab"])
-            assert rc_ok == 0u8 && err_ok.is_empty()
-            let logged = std.sys.Fs.read_text(log)?
-            assert logged.contains("SOCK=tcp:127.0.0.1:5037 SER= SEC= ARGS=-s emulator-5554 shell")
-            assert logged.contains("ARGS=-s emulator-5554 exec-out uiautomator dump /dev/tty")
-        }
-    }
-}
-
-test "ui: android-blending and android-surface-modes stage PNGs safely and verify pixels" {
-    if std.os.windows() { return }
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
-        let td = std.r#test.TempDir.with_prefix("bdev-ui-img-t")?
-        defer td.close_quiet()
-        let root = td.path()
-        let bin = std.path.join(root, "bin")
-        let scratch = std.path.join(root, "tmp")
-        let log = std.path.join(root, "magick.log")
-        let mode_file = std.path.join(root, "mode.txt")
-        std.sys.Fs.make_dir_all(bin)?
-        std.sys.Fs.make_dir_all(scratch)?
-        ui_test_write_bytes(mode_file, "ok")?
-
-        let qlog = std.os.shell_quote(log)
-        let qmode = std.os.shell_quote(mode_file)
-        let stub = "#!/bin/sh\nset -eu\n"
-        stub.push("test -z \"$${MAGICK_CONFIGURE_PATH:-}\"\n")
-        stub.push("printf '%s %s\\n' \"$$1\" \"$$3\" >> ${qlog}\n")
-        stub.push("m=$$(cat ${qmode})\n")
-        stub.push("if [ \"$$m\" = 'short' ]; then printf 'ab'; exit 0; fi\n")
-        stub.push("if [ \"$$m\" = 'bad' ]; then printf '\\001\\002\\003'; exit 0; fi\n")
-        stub.push("case \"$$1:$$3\" in\n")
-        // +-1 tolerance on encoded (230,240): 129,127,128 vs 128,128,128.
-        stub.push("  png:encoded.png:1x1+230+240) printf '\\201\\177\\200' ;;\n")
-        stub.push("  png:encoded.png:1x1+700+240) printf '\\165\\165\\165' ;;\n")
-        stub.push("  png:encoded.png:1x1+220+430) printf '\\340\\340\\340' ;;\n")
-        stub.push("  png:encoded.png:1x1+250+680) printf '\\050\\110\\150' ;;\n")
-        stub.push("  png:linear.png:1x1+230+240) printf '\\274\\274\\274' ;;\n")
-        stub.push("  png:linear.png:1x1+700+240) printf '\\247\\247\\247' ;;\n")
-        stub.push("  png:linear.png:1x1+220+430) printf '\\361\\361\\361' ;;\n")
-        stub.push("  png:linear.png:1x1+250+680) printf '\\071\\150\\230' ;;\n")
-        stub.push("  png:surf-linear.png:1x1+100+1400) printf '\\000\\000\\000' ;;\n")
-        stub.push("  png:surf-encoded.png:1x1+100+1400) printf '\\000\\000\\000' ;;\n")
-        stub.push("  png:surf-linear-overlay.png:1x1+100+1400) printf '\\122\\222\\316' ;;\n")
-        stub.push("  png:surf-encoded-overlay.png:1x1+100+1400) printf '\\122\\222\\316' ;;\n")
-        stub.push("  *) echo \"unexpected $$1 $$3\" >&2; exit 9 ;;\n")
-        stub.push("esac\n")
-        assert ci_write_executable(std.path.join(bin, "magick"), stub) is .Ok(_)
-
-        let png = ui_test_png_header(1080u32, 2400u32)
-        // Caller filename has a coder-like ':' prefix and ESC byte; magick must never see it.
-        let enc = std.path.join(root, "ephemeral:enc\x1b.png")
-        let lin = std.path.join(root, "lin.png")
-        let small = std.path.join(root, "small.png")
-        let link = std.path.join(root, "link.png")
-        ui_test_write_bytes(enc, png.view_of())?
-        ui_test_write_bytes(lin, png.view_of())?
-        ui_test_write_bytes(small, ui_test_png_header(100u32, 100u32).view_of())?
-        std.sys.Fs.symlink(lin, link)?
-
-        let sys_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
-        provide { std.sys.Env.Test } {
-            std.sys.Env.Test.set("PATH", "${bin}:${sys_path}")
-            std.sys.Env.Test.set("TMPDIR", scratch)
-            std.sys.Env.Test.set("MAGICK_CONFIGURE_PATH", "/evil")
-
-            let (rc_ok, _, err_ok) = ui_test_run_words(
-                ["ui", "android-blending", enc.clone(), lin],
-            )
-            assert rc_ok == 0u8 && err_ok.is_empty()
-            let logged = std.sys.Fs.read_text(log)?
-            assert logged.contains("png:encoded.png 1x1+230+240")
-            assert logged.contains("png:linear.png 1x1+250+680")
-            assert !logged.contains("ephemeral:")
-
-            // Symlink and undersized PNG are rejected.
-            let (rc_lnk, _, err_lnk) = ui_test_run_words(["ui", "android-blending", link])
-            assert rc_lnk == 1u8 && err_lnk.contains("cannot read")
-            let (rc_sm, _, err_sm) = ui_test_run_words(["ui", "android-blending", small])
-            assert rc_sm == 1u8 && err_sm.contains("outside PNG bounds 100x100")
-
-            // Mismatch escapes ESC in caller filename; short output fails closed.
-            ui_test_write_bytes(mode_file, "bad")?
-            let (rc_bad, _, err_bad) = ui_test_run_words(["ui", "android-blending", enc.clone()])
-            assert rc_bad == 1u8 && err_bad.contains("expected 128 128 128, got 1 2 3")
-            assert !err_bad.contains("\x1b")
-
-            ui_test_write_bytes(mode_file, "short")?
-            let (rc_sh, _, err_sh) = ui_test_run_words(["ui", "android-blending", enc])
-            assert rc_sh == 1u8 && err_sh.contains("expected 3 RGB bytes")
-
-            // Surface modes: all 4 cases pass, ESC in matching log line is escaped.
-            let sdir = std.path.join(root, "surf")
-            std.sys.Fs.make_dir_all(sdir)?
-            for c in UI_SURFACE_CASES {
-                let txt = "noise\nformat=${c.format} z=${c.z} \x1b[31mok\n"
-                ui_test_write_bytes(std.path.join(sdir, "surf-${c.mode}.txt"), txt)?
-                ui_test_write_bytes(std.path.join(sdir, "surf-${c.mode}.png"), png.view_of())?
-            }
-            ui_test_write_bytes(mode_file, "ok")?
-            let (rc_s, out_s, err_s) = ui_test_run_words(
-                ["ui", "android-surface-modes", sdir.clone()],
-            )
-            assert rc_s == 0u8 && err_s.is_empty()
-            assert out_s.contains("format=4 z=-2") && out_s.contains("format=-3 z=-1")
-            assert !out_s.contains("\x1b")
-
-            // Pixel mismatch formats uppercase hex.
-            ui_test_write_bytes(mode_file, "bad")?
-            let (rc_sb, _, err_sb) = ui_test_run_words(
-                ["ui", "android-surface-modes", sdir.clone()],
-            )
-            assert rc_sb == 1u8 && err_sb.contains("linear: expected 000000, got 010203")
-
-            // Missing format/z line and symlinked log both fail closed.
-            ui_test_write_bytes(mode_file, "ok")?
-            let lin_txt = std.path.join(sdir, "surf-linear.txt")
-            ui_test_write_bytes(lin_txt, "format=99 z=0\n")?
-            let (rc_sm2, _, err_sm2) = ui_test_run_words(
-                ["ui", "android-surface-modes", sdir.clone()],
-            )
-            assert rc_sm2 == 1u8 && err_sm2.contains("missing 'format=4 z=-2'")
-
-            let real_txt = std.path.join(root, "real.txt")
-            ui_test_write_bytes(real_txt, "format=4 z=-2\n")?
-            std.sys.Fs.remove(lin_txt)?
-            std.sys.Fs.symlink(real_txt, lin_txt)?
-            let (rc_sl, _, err_sl) = ui_test_run_words(["ui", "android-surface-modes", sdir])
-            assert rc_sl == 1u8 && err_sl.contains("cannot read")
-        }
-    }
-}
-
 test "ui: ci_pkg_select_targets picks ui_tests for shader inputs and keeps zero-test gate" {
     let members: [str; 2] = ["apps/bdev", "pkg/ui"]
     let want: (str, str) = (CI_PKG_UI_SHADER_TEST_REL.clone(), "apps/bdev")
-    for rel in UI_SHADER_INPUT_RELS {
-        let picked = match ci_pkg_select_targets(members, ["M\tpkg/ui/${rel}"]) {
-            .Ok(v) => v,
-            .Err(_) => [],
-        }
+    // Independent list of every expected shader, manifest, and script path in pkg/ui.
+    let expected_inputs: [str; 9] = [
+        "pkg/ui/linux/shaders.wgsl.inc",
+        "pkg/ui/mac/shaders.metal.inc",
+        "pkg/ui/mac/ui_types.metal.inc",
+        "pkg/ui/mac/shaders.metallib",
+        "pkg/ui/mac/shaders_metallib.inc",
+        "pkg/ui/win/shaders.hlsl",
+        "pkg/ui/win/shaders_dxil.inc",
+        "pkg/ui/win/build-dxil.sh",
+        "pkg/ui/ui_clips.h",
+    ]
+    for path in expected_inputs {
+        let picked = ci_pkg_select_targets(members, ["M\t${path}"]).ok() ?? []
         assert picked.contains(want)
         assert picked.contains(("pkg/ui/", "pkg/ui"))
     }
-    let plain = match ci_pkg_select_targets(members, ["M\tpkg/ui/style.blood"]) {
-        .Ok(v) => v,
-        .Err(_) => [],
+    for other in ["pkg/ui/style.blood", "pkg/ui/mac/metal_mac.m", "pkg/ui/win/d3d12_win.c"] {
+        let picked = ci_pkg_select_targets(members, ["M\t${other}"]).ok() ?? []
+        assert !picked.contains(want)
     }
-    assert plain == [("pkg/ui/style.blood", "pkg/ui")]
-
-    let no_bdev = match ci_pkg_select_targets(["pkg/ui"], ["M\tpkg/ui/ui_clips.h"]) {
-        .Ok(v) => v,
-        .Err(_) => [],
-    }
+    let no_bdev = ci_pkg_select_targets(["pkg/ui"], ["M\tpkg/ui/ui_clips.h"]).ok() ?? []
     assert no_bdev == [("pkg/ui/", "pkg/ui")]
 
-    let subsumed = match ci_pkg_select_targets(
+    let subsumed = ci_pkg_select_targets(
         members,
         ["M\tapps/bdev/package.blood", "M\tpkg/ui/ui_clips.h"],
-    ) {
-        .Ok(v) => v,
-        .Err(_) => [],
-    }
+    ).ok() ?? []
     assert subsumed.contains(("apps/bdev/", "apps/bdev")) && !subsumed.contains(want)
 
     if std.os.windows() { return }
@@ -602,64 +380,49 @@ test "ui: ci_pkg_select_targets picks ui_tests for shader inputs and keeps zero-
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
         let .Ok(tmp) = ci_make_temp_dir("bdev-ui-pkg-zero") else { assert false; return }
         defer { ci_remove_tree_quiet(tmp) }
-        let repo = std.path.join_in(flavor, tmp, "repo")
-        let cache = std.path.join_in(flavor, tmp, "cache")
-        let mem = std.path.join_in(flavor, tmp, "members.txt")
+        let fx = pkg_test_make_zero_fixture(tmp, "apps/bdev\npkg/ui\nbench/compress\n")?
         let mem_bdev = std.path.join_in(flavor, tmp, "members-bdev.txt")
-        let run_log = std.path.join_in(flavor, tmp, "run.log")
-        let fb = std.path.join_in(flavor, tmp, "fake-blood")
-        std.sys.Fs.make_dir_all(std.path.join_in(flavor, repo, "pkg/ui"))?
-        std.sys.Fs.make_dir_all(cache)?
-        assert release_write(mem, "apps/bdev\npkg/ui\n") is .Ok(_)
+        let mem_allow = std.path.join_in(flavor, tmp, "members-allow.txt")
         assert release_write(mem_bdev, "apps/bdev\n") is .Ok(_)
+        assert release_write(mem_allow, "apps/bdev\nbench/compress\n") is .Ok(_)
 
-        let qlog = std.os.shell_quote(run_log)
-        let ok_list = "{\"ok\":true,\"listing\":true,\"listed\":1,\"picked\":1,\"passed\":0,"
-        ok_list.push("\"failed\":0,\"exit_code\":0,\"choices\":[{\"name\":\"bdev.ui_ok\",")
-        ok_list.push("\"refusal\":\"\",\"observation\":null}],\"refusals\":[]}")
-        let empty_list = "{\"ok\":false,\"listing\":true,\"listed\":0,\"picked\":0,\"passed\":0,"
-        empty_list.push("\"failed\":0,\"exit_code\":2,\"refused\":1,\"choices\":[],")
-        empty_list.push("\"refusals\":[{\"name\":\"sel\",\"why\":\"no matching tests\"}]}")
-        let ok_run = "{\"ok\":true,\"listing\":false,\"picked\":1,\"passed\":1,\"failed\":0,"
-        ok_run.push("\"exit_code\":0,\"choices\":[{\"name\":\"bdev.ui_ok\",\"refusal\":\"\",")
-        ok_run.push("\"observation\":{\"stop\":\"Complete\"}}],\"refusals\":[]}")
-        let fb_src = "#!/bin/sh\nset -eu\ncase \"$$*\" in\n"
-        fb_src.push("  *\"--list\"*\"ui_tests.blood\"*) printf '%s\\n' '${ok_list}' ;;\n")
-        fb_src.push("  *\"--list\"*) printf '%s\\n' '${empty_list}'; exit 2 ;;\n")
-        fb_src.push("  *) printf '%s\\n' \"$$*\" >> ${qlog}; printf '%s\\n' '${ok_run}' ;;\n")
-        fb_src.push("esac\n")
-        assert ci_write_executable(fb, fb_src) is .Ok(_)
-
-        let git_env = ci_git_isolated_env()
-        let init = ci_exec(
-            "git",
-            ["init", "-q", "--object-format=sha1", "--template="],
-            repo,
-            .Some(git_env.view_of()),
-        )
-        assert init.code == 0u64
-        assert release_write(std.path.join_in(flavor, repo, "README.md"), "init\n") is .Ok(_)
-        assert pkg_test_git_commit(repo, "init", git_env.view_of())
-
-        // 1. Zero-test pkg/ui/ must still fail closed when ui_tests.blood is injected.
-        let clips_p = std.path.join_in(flavor, repo, "pkg/ui/ui_clips.h")
+        // 1. Zero-test pkg/ui/ still fails closed when both drift tests are injected.
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, fx.repo, "pkg/ui"))?
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, fx.repo, "bench/compress"))?
+        let clips_p = std.path.join_in(flavor, fx.repo, "pkg/ui/ui_clips.h")
+        let readme_p = std.path.join_in(flavor, fx.repo, "pkg/README.md")
+        let allow_p = std.path.join_in(flavor, fx.repo, "bench/compress/package.blood")
         assert release_write(clips_p, "/* 1 */\n") is .Ok(_)
-        assert release_write(std.path.join_in(flavor, repo, "pkg/README.md"), "# pkg\n") is .Ok(_)
-        assert pkg_test_git_commit(repo, "touch shader and catalog", git_env.view_of())
+        assert release_write(readme_p, "# pkg\n") is .Ok(_)
+        assert release_write(allow_p, "Package { name: \"bench.compress\" }\n") is .Ok(_)
+        assert pkg_test_git_commit(fx.repo, "touch shader, catalog, allow", fx.git_env.view_of())
+
         std.sys.Stdio.Capture.clear_stderr()
         let rc_zero = run_ci_pkg_tests([
-            "--root", repo.clone(), "--members", mem, "--blood", fb.clone(),
-            "--cache-dir", cache.clone(), "HEAD~1",
+            "--root", fx.repo.clone(), "--members", fx.mem.clone(), "--blood", fx.fb.clone(),
+            "--cache-dir", fx.cache.clone(), "HEAD~1",
         ])
         let err_zero = std.sys.Stdio.Capture.stderr_text() ?? ""
         assert rc_zero == 2u8 && err_zero.contains("zero tests") && err_zero.contains("pkg/ui")
-        assert !std.sys.Fs.exists(run_log)?
+        assert !std.sys.Fs.exists(fx.run_log)?
 
-        // 2. When only injected bdev drift tests are picked (rest empty), picked stays intact.
+        // 2. When only injected bdev drift tests are picked (rest empty), both targets survive.
         let rc_both = run_ci_pkg_tests([
-            "--root", repo, "--members", mem_bdev, "--blood", fb, "--cache-dir", cache, "HEAD~1",
+            "--root", fx.repo.clone(), "--members", mem_bdev, "--blood", fx.fb.clone(),
+            "--cache-dir", fx.cache.clone(), "HEAD~1",
         ])
         assert rc_both == 0u8
-        assert std.sys.Fs.read_text(run_log)?.contains("bdev.ui_ok")
+        let log_both = std.sys.Fs.read_text(fx.run_log)?
+        assert log_both.contains("bdev.cat_ok") && log_both.contains("bdev.ui_ok")
+
+        // 3. When deferred behind an allowlisted zero-test member, both targets still run.
+        std.sys.Fs.remove(fx.run_log)?
+        let rc_def = run_ci_pkg_tests([
+            "--root", fx.repo, "--members", mem_allow, "--blood", fx.fb,
+            "--cache-dir", fx.cache, "HEAD~1",
+        ])
+        assert rc_def == 0u8
+        let log_def = std.sys.Fs.read_text(fx.run_log)?
+        assert log_def.contains("bdev.cat_ok") && log_def.contains("bdev.ui_ok")
     }
 }
