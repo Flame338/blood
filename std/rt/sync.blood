@@ -3812,14 +3812,14 @@ priv struct HogGateInput {
 
 /// Last successful host-telemetry observation retained for the hog-loan gate across idle disarm
 /// and failed telemetry samples, independently of `POOL_SPIN_SUPPRESS_OFF`.
-@derive(Copy, std.Eq)
+@derive(Copy)
 priv struct HogTelemState {
     priv mem_pressure: bool = false,
     priv throttled: bool = false,
 }
 
 /// Per-slot CPU-hog progress state stored in `ST_HOG_*` and stepped by [[pool_hog_cpu_step]].
-@derive(Copy, std.Eq)
+@derive(Copy)
 priv struct HogSlotState {
     priv base_cpu_ns: u64 = 0,
     priv last_cpu_ns: u64 = 0,
@@ -3827,8 +3827,18 @@ priv struct HogSlotState {
     priv confirmed: bool = false,
 }
 
+/// Primitive field equality for [[HogSlotState]], avoiding derived `std.Eq` calls to counted
+/// `std.Eq_for_{u64,bool}` helpers from uncounted `std.rt` units.
+@inline
+priv fn pool_hog_slot_eq(a: HogSlotState, b: HogSlotState) -> bool {
+    a.base_cpu_ns == b.base_cpu_ns
+        && a.last_cpu_ns == b.last_cpu_ns
+        && a.last_ns == b.last_ns
+        && a.confirmed == b.confirmed
+}
+
 /// Outcome of one per-thread CPU-time sample for an overdue slot ([[pool_hog_cpu_step]]).
-@derive(Copy, std.Eq)
+@derive(Copy)
 priv enum HogSample {
     /// No valid CPU or monotonic clock reading; fail closed and clear slot state.
     Unavailable,
@@ -4085,10 +4095,10 @@ priv fn pool_hog_scan(page: u64, now_ns: u64, threshold_ns: u64, mode: HogScanMo
         match pool_hog_cpu_step(prev, cpu, now_ns, threshold_ns) {
             .Unavailable => pool_hog_clear_slot(st_a),
             .Tracking(next) => {
-                if next != prev { pool_hog_store_slot(st_a, done, blk_gen, next) }
+                if !pool_hog_slot_eq(next, prev) { pool_hog_store_slot(st_a, done, blk_gen, next) }
             }
             .Confirmed(next) => {
-                if next != prev { pool_hog_store_slot(st_a, done, blk_gen, next) }
+                if !pool_hog_slot_eq(next, prev) { pool_hog_store_slot(st_a, done, blk_gen, next) }
                 hogs += 1
             }
         }

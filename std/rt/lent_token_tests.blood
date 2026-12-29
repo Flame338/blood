@@ -472,6 +472,15 @@ test "hog loan and combined loan merge within bounded cap and without overflow" 
     assert pool_lent_total(4, std.u64.MAX, std.u64.MAX, std.u64.MAX) == std.u64.MAX - 4
 }
 
+priv fn hog_sample_eq(a: HogSample, b: HogSample) -> bool {
+    match (a, b) {
+        (.Unavailable, .Unavailable) => true,
+        (.Tracking(x), .Tracking(y)) => pool_hog_slot_eq(x, y),
+        (.Confirmed(x), .Confirmed(y)) => pool_hog_slot_eq(x, y),
+        _ => false,
+    }
+}
+
 test "hog gate requires aged queue, real CPU advance, and higher constrained threshold" {
     let aged = POOL_HOG_QUEUE_AGE_NS
     // Fresh enqueues, zero target, and high memory pressure suppress hog loans.
@@ -545,75 +554,81 @@ test "hog gate requires aged queue, real CPU advance, and higher constrained thr
     let t0: u64 = 10_000_000
     let empty = HogSlotState {}
     let s0 = HogSlotState { base_cpu_ns: base, last_cpu_ns: base, last_ns: t0, confirmed: false }
-    assert pool_hog_cpu_step(empty, 0, t0, q) == .Unavailable
-    assert pool_hog_cpu_step(s0, 0, t0 + 1_000_000, q) == .Unavailable
-    assert pool_hog_cpu_step(s0, base, 0, q) == .Unavailable
-    assert pool_hog_cpu_step(empty, base, t0, q) == .Tracking(s0)
-    assert pool_hog_cpu_step(s0, base, t0 + 1_000_000, q) == .Tracking(s0)
-    assert pool_hog_cpu_step(s0, base + 1_000_000, t0 + 1_000_000, q) == .Tracking(HogSlotState {
-        base_cpu_ns: base, last_cpu_ns: base + 1_000_000, last_ns: t0 + 1_000_000,
-        confirmed: false,
-    })
-    assert pool_hog_cpu_step(s0, base + q - 1, t0 + 1_000_000, q) == .Tracking(HogSlotState {
-        base_cpu_ns: base, last_cpu_ns: base + q - 1, last_ns: t0 + 1_000_000, confirmed: false,
-    })
-    let c0 = HogSlotState {
-        base_cpu_ns: base, last_cpu_ns: base + q, last_ns: t0 + 1_000_000, confirmed: true,
-    }
-    assert pool_hog_cpu_step(s0, base + q, t0 + 1_000_000, q) == .Confirmed(c0)
+    let t1 = t0 + 1_000_000
+    assert pool_hog_cpu_step(empty, 0, t0, q) is .Unavailable
+    assert pool_hog_cpu_step(s0, 0, t1, q) is .Unavailable
+    assert pool_hog_cpu_step(s0, base, 0, q) is .Unavailable
+    assert hog_sample_eq(pool_hog_cpu_step(empty, base, t0, q), .Tracking(s0))
+    assert hog_sample_eq(pool_hog_cpu_step(s0, base, t1, q), .Tracking(s0))
+    assert hog_sample_eq(pool_hog_cpu_step(s0, base + 1_000_000, t1, q), .Tracking(HogSlotState {
+        base_cpu_ns: base, last_cpu_ns: base + 1_000_000, last_ns: t1, confirmed: false,
+    }))
+    assert hog_sample_eq(pool_hog_cpu_step(s0, base + q - 1, t1, q), .Tracking(HogSlotState {
+        base_cpu_ns: base, last_cpu_ns: base + q - 1, last_ns: t1, confirmed: false,
+    }))
+    let c0 = HogSlotState { base_cpu_ns: base, last_cpu_ns: base + q, last_ns: t1, confirmed: true }
+    assert hog_sample_eq(pool_hog_cpu_step(s0, base + q, t1, q), .Confirmed(c0))
     // Constrained (target == 1 or throttled) rejects 2 ms and confirms at 10 ms CPU advance.
-    assert pool_hog_cpu_step(s0, base + q, t0 + 1_000_000, cq) == .Tracking(HogSlotState {
-        base_cpu_ns: base, last_cpu_ns: base + q, last_ns: t0 + 1_000_000, confirmed: false,
-    })
-    assert pool_hog_cpu_step(s0, base + cq - 1, t0 + 1_000_000, cq) == .Tracking(HogSlotState {
-        base_cpu_ns: base, last_cpu_ns: base + cq - 1, last_ns: t0 + 1_000_000, confirmed: false,
-    })
-    assert pool_hog_cpu_step(s0, base + cq, t0 + 1_000_000, cq) == .Confirmed(HogSlotState {
-        base_cpu_ns: base, last_cpu_ns: base + cq, last_ns: t0 + 1_000_000, confirmed: true,
-    })
+    assert hog_sample_eq(pool_hog_cpu_step(s0, base + q, t1, cq), .Tracking(HogSlotState {
+        base_cpu_ns: base, last_cpu_ns: base + q, last_ns: t1, confirmed: false,
+    }))
+    assert hog_sample_eq(pool_hog_cpu_step(s0, base + cq - 1, t1, cq), .Tracking(HogSlotState {
+        base_cpu_ns: base, last_cpu_ns: base + cq - 1, last_ns: t1, confirmed: false,
+    }))
+    assert hog_sample_eq(pool_hog_cpu_step(s0, base + cq, t1, cq), .Confirmed(HogSlotState {
+        base_cpu_ns: base, last_cpu_ns: base + cq, last_ns: t1, confirmed: true,
+    }))
     // Zero threshold fails closed; backward CPU or monotonic clock re-baselines without wrapping.
-    assert pool_hog_cpu_step(s0, base + 100_000_000, t0 + 1_000_000, 0) == .Tracking(HogSlotState {
-        base_cpu_ns: base, last_cpu_ns: base + 100_000_000, last_ns: t0 + 1_000_000,
-        confirmed: false,
-    })
-    assert pool_hog_cpu_step(s0, base - 1, t0 + 1_000_000, q) == .Tracking(HogSlotState {
-        base_cpu_ns: base - 1, last_cpu_ns: base - 1, last_ns: t0 + 1_000_000, confirmed: false,
-    })
-    assert pool_hog_cpu_step(c0, base + q, t0, q) == .Tracking(HogSlotState {
+    assert hog_sample_eq(pool_hog_cpu_step(s0, base + 100_000_000, t1, 0), .Tracking(HogSlotState {
+        base_cpu_ns: base, last_cpu_ns: base + 100_000_000, last_ns: t1, confirmed: false,
+    }))
+    assert hog_sample_eq(pool_hog_cpu_step(s0, base - 1, t1, q), .Tracking(HogSlotState {
+        base_cpu_ns: base - 1, last_cpu_ns: base - 1, last_ns: t1, confirmed: false,
+    }))
+    assert hog_sample_eq(pool_hog_cpu_step(c0, base + q, t0, q), .Tracking(HogSlotState {
         base_cpu_ns: base + q, last_cpu_ns: base + q, last_ns: t0, confirmed: false,
-    })
+    }))
 
     // Repeated identical CPU readings after confirmation stay within hysteresis, then expire and
     // re-baseline so the slot must earn a fresh threshold_ns of CPU advance.
     let tc = c0.last_ns
-    assert pool_hog_cpu_step(c0, base + q, tc + POOL_HOG_SAMPLE_NS, q) == .Confirmed(c0)
-    assert pool_hog_cpu_step(c0, base + q, tc + POOL_HOG_STALE_NS - 1, q) == .Confirmed(c0)
+    assert hog_sample_eq(
+        pool_hog_cpu_step(c0, base + q, tc + POOL_HOG_SAMPLE_NS, q), .Confirmed(c0),
+    )
+    assert hog_sample_eq(
+        pool_hog_cpu_step(c0, base + q, tc + POOL_HOG_STALE_NS - 1, q), .Confirmed(c0),
+    )
     let exp = HogSlotState {
         base_cpu_ns: base + q, last_cpu_ns: base + q, last_ns: tc + POOL_HOG_STALE_NS,
         confirmed: false,
     }
-    assert pool_hog_cpu_step(c0, base + q, tc + POOL_HOG_STALE_NS, q) == .Tracking(exp)
-    assert pool_hog_cpu_step(exp, base + q + 1_000_000, exp.last_ns + 1_000_000, q)
-        == .Tracking(HogSlotState {
+    assert hog_sample_eq(pool_hog_cpu_step(c0, base + q, tc + POOL_HOG_STALE_NS, q), .Tracking(exp))
+    assert hog_sample_eq(
+        pool_hog_cpu_step(exp, base + q + 1_000_000, exp.last_ns + 1_000_000, q),
+        .Tracking(HogSlotState {
             base_cpu_ns: base + q, last_cpu_ns: base + q + 1_000_000,
             last_ns: exp.last_ns + 1_000_000, confirmed: false,
-        })
-    assert pool_hog_cpu_step(exp, base + 2 * q, exp.last_ns + 2_000_000, q)
-        == .Confirmed(HogSlotState {
+        }),
+    )
+    assert hog_sample_eq(
+        pool_hog_cpu_step(exp, base + 2 * q, exp.last_ns + 2_000_000, q),
+        .Confirmed(HogSlotState {
             base_cpu_ns: base + q, last_cpu_ns: base + 2 * q,
             last_ns: exp.last_ns + 2_000_000, confirmed: true,
-        })
+        }),
+    )
 
     // Constrained-to-normal transition with zero new CPU progress must not confirm (3 ms burned
     // under 10 ms stays unconfirmed when threshold drops to 2 ms until CPU actually advances).
     let cpu3 = base + 3_000_000
+    let t2 = t0 + 2_000_000
     let c3 = HogSlotState { base_cpu_ns: base, last_cpu_ns: cpu3, last_ns: t0, confirmed: true }
     let d3 = HogSlotState { base_cpu_ns: base, last_cpu_ns: cpu3, last_ns: t0, confirmed: false }
-    assert pool_hog_cpu_step(c3, cpu3, t0 + 1_000_000, cq) == .Tracking(d3)
-    assert pool_hog_cpu_step(d3, cpu3, t0 + 2_000_000, q) == .Tracking(d3)
-    assert pool_hog_cpu_step(d3, cpu3 + 1_000, t0 + 2_000_000, q) == .Confirmed(HogSlotState {
-        base_cpu_ns: base, last_cpu_ns: cpu3 + 1_000, last_ns: t0 + 2_000_000, confirmed: true,
-    })
+    assert hog_sample_eq(pool_hog_cpu_step(c3, cpu3, t1, cq), .Tracking(d3))
+    assert hog_sample_eq(pool_hog_cpu_step(d3, cpu3, t2, q), .Tracking(d3))
+    assert hog_sample_eq(pool_hog_cpu_step(d3, cpu3 + 1_000, t2, q), .Confirmed(HogSlotState {
+        base_cpu_ns: base, last_cpu_ns: cpu3 + 1_000, last_ns: t2, confirmed: true,
+    }))
 
     // Continuous queue-age tracking, sleep-overshoot detection, and bounded overshoot cooldown.
     assert pool_hog_queue_since(0, 0) == 0
