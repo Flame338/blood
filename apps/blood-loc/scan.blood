@@ -224,18 +224,20 @@ priv fn ruby_tok_step(mut st: ScanState, b: u8) {
         }
         return
     }
-    if s == RB_PCT {
-        if b == 'r' { st.ident_len = RB_PCT_R; return }
-        st.ident_len = RB_ALLOW; s = RB_ALLOW
-    } else if s == RB_PCT_R {
-        if b > ' ' && b < 127 && !is_ident(b) {
+    if s == RB_PCT || s == RB_PCT_R {
+        if s == RB_PCT && (b == 'r' || b == 'q' || b == 'Q' || b == 'w' || b == 'W'
+            || b == 'i' || b == 'I' || b == 's' || b == 'x') {
+            st.ident_buf[0] = b; st.ident_len = RB_PCT_R; return
+        }
+        if b > ' ' && b < 127 && !is_ident(b) && (s == RB_PCT_R || b != '=') {
             st.ident_buf[0] = b
             st.ident_buf[1] = match b { '{' => '}', '(' => ')', '[' => ']', '<' => '>', _ => b }
             st.ident_buf[2] = 0
             st.ident_len = RB_PCT_BODY
             return
         }
-        st.ident_buf[0] = 'r'; st.ident_len = 1; s = 1
+        s = if s == RB_PCT { RB_ALLOW } else if st.ident_buf[0] >= 'a' { 1 } else { RB_SIGIL }
+        st.ident_len = s
     }
     if is_ws(b) {
         if s >= 1 && s <= 6 {
@@ -2736,6 +2738,12 @@ priv fn Cursor.in_code_hit(mut k: Cursor, d: [u8], lx: Lexer, i: u64, hit: u64, 
         if is_ruby && st.ident_len != RB_PCT_BODY { st.ident_len = RB_DENY }
         k.i = hit + 2u64; k.seg_lo = k.i
         return Step.Go
+    }
+    if is_ruby && st.ident_len == RB_PCT_BODY {
+        k.line = .Code
+        ruby_tok_step(mut st, b)
+        k.i = hit + 1; k.seg_lo = k.i
+        return .Go
     }
     if b == '/' && is_ruby {
         let s = if st.ident_len >= 1 && st.ident_len <= 6 {

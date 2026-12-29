@@ -2853,7 +2853,7 @@ test "Ruby regexp literals keep quotes inside and leave division intact across c
     assert std.mem.size_of<Cursor>() == 64
     assert std.mem.size_of<ScanState>() == 64
     let rb = spec_of("a.rb")
-    let cases: [([u8], (u64, u64, u64)); 45] = [
+    let cases: [([u8], (u64, u64, u64)); 60] = [
         // Double and single quotes inside regexp literals across expression-start contexts.
         (b"x = /\"/\n# c\n", (2, 1, 1)),
         (b"x = /'/\n# c\n", (2, 1, 1)),
@@ -2879,18 +2879,33 @@ test "Ruby regexp literals keep quotes inside and leave division intact across c
         (b"x = /\"a\\/b/\n# c\n", (2, 1, 1)),
         (b"x = /\"a\\\\/\n# c\n", (2, 1, 1)),
         (b"x = /[\"\\/]/\n# c\n", (2, 1, 1)),
-        (b"x = /(?#[)/; s = \"a/b\"\n# c\n", (2, 1, 1)),
+        (b"x = [/(?#[)/]; s = \"a/b\"\n# c\n", (2, 1, 1)),
         (b"x = /#\"/\n# c\n", (2, 1, 1)),
         (b"x = // # trailing\n# c\n", (2, 1, 1)),
         (b"x = /\"foo/ # trailing\n# c\n", (2, 1, 1)),
         (b"x = /*\"/\n# c\n", (2, 1, 1)),
-        // `%r<delim>` keeps `/` inert until its matching closer or newline.
+        // Percent literals keep `/`, quotes, and `#` inert until their matching closer or newline.
         (b"s.gsub(%r{/+}, \"/\")\n# c\n", (2, 1, 1)),
         (b"s.gsub(%r{/+}, '/')\n# c\n", (2, 1, 1)),
-        (b"s.gsub(%r{\\}/+}, \"/\")\n# c\n", (2, 1, 1)),
-        (b"s.gsub(%r{a{1}/+}, \"/\")\n# c\n", (2, 1, 1)),
-        (b"puts %r(/+), %r[/+], %r</+>, %r!/+!, %r/a/, \"a/b\"\n# c\n", (2, 1, 1)),
-        (b"x = [%r{/+}i / 2, \"a/b\"]\n# c\n", (2, 1, 1)),
+        (b"s.gsub(%r{\\}|/+}, \"/\")\n# c\n", (2, 1, 1)),
+        (b"s.gsub(%r{a{1}|/+}, \"/\")\n# c\n", (2, 1, 1)),
+        (b"[%r(/+), \"a/b\"]\n# c\n", (2, 1, 1)),
+        (b"[%r[/+], \"a/b\"]\n# c\n", (2, 1, 1)),
+        (b"[%r</+>, \"a/b\"]\n# c\n", (2, 1, 1)),
+        (b"[%r|/+|, \"a/b\"]\n# c\n", (2, 1, 1)),
+        (b"[%r//, \"a\n# in\n\"]\n# c\n", (4, 3, 1)),
+        (b"x = [%r{a}in / 2, \"a/b\"]\n# c\n", (2, 1, 1)),
+        (b"s.gsub(%r{\"foo\"|/+}, \"/\")\n# c\n", (2, 1, 1)),
+        (b"s.gsub(%r{'foo'|/+}, '/')\n# c\n", (2, 1, 1)),
+        (b"x = %r{\"}\n# c\n", (2, 1, 1)),
+        (b"expect(%w[/a]).to eq([\"/a\"])\n# c\n", (2, 1, 1)),
+        (b"[%q{/}, \"a/b\"]\n# c\n", (2, 1, 1)),
+        (b"[%Q{/}, \"a/b\"]\n# c\n", (2, 1, 1)),
+        (b"[%{/foo}, \"a/b\"]\n# c\n", (2, 1, 1)),
+        (b"[%i[/], \"a/b\"]\n# c\n", (2, 1, 1)),
+        (b"[%s{/}, \"a/b\"]\n# c\n", (2, 1, 1)),
+        (b"[%x{ls /tmp}, \"a/b\"]\n# c\n", (2, 1, 1)),
+        (b"a %= 2; s = \"a\n# in\n\"\nb = a % (c)\n# c\n", (5, 4, 1)),
         // `yield`, floats, ranges, and trailing regexp flags stay division when spaced/numeric.
         (b"def f\n  [yield / 2, \"a/b\"]\nend\n# c1\n# c2\n", (5, 3, 2)),
         (b"yield /\"foo/\n# c\n", (2, 1, 1)),
