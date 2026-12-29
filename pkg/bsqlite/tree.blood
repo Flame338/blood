@@ -286,27 +286,48 @@ priv fn tr_emit_record(vals: [OwnedVal], id: i64, slots: [Field], codes: [u64], 
     }
 }
 
+/// Fill `codes` with each slot's canonical serial type; return `(serial_bytes, body_bytes)`.
+@inline
+priv fn record_codes(vals: [OwnedVal], id: i64, slots: [Field], mut codes: [u64]) -> (u64, u64) fails { Error } {
+    let (serials, body) = (0u64, 0u64)
+    for i in 0..codes.len {
+        let c = tr_code(vals, id, tr_field(vals, slots, i)?)?
+        codes[i] = c; serials += varint_len(c); body += serial_len(c)?
+    }
+    (serials, body)
+}
+
+@inline
+priv fn emit_record_within(vals: [OwnedVal], id: i64, slots: [Field], codes: [u64],
+                           serials: u64, body: u64, limit: u64, mut out: std.bytes.Bytes) -> bool {
+    if serials >= limit || body >= limit - serials || serials > std.u64.MAX - 9 { return false }
+    let h = serial_header_len(serials)
+    if h > limit || body > limit - h { return false }
+    tr_emit_record(vals, id, slots, codes, serials, body, mut out)
+    true
+}
+
+/// Encode one canonical record into `out` (cleared first) when its total length is at most
+/// `limit`; otherwise return `false` without reserving `out`. Empty slots write every value.
+@inline
+priv fn put_record_within(vals: [OwnedVal], id: i64, slots: [Field], limit: u64,
+                          mut out: std.bytes.Bytes) -> bool fails { Error } {
+    out.clear()
+    let n = if slots.len == 0 { vals.len } else { slots.len }
+    if n <= 32 {
+        let codes = [0u64; 32]
+        let (serials, body) = record_codes(vals, id, slots, mut codes[0..n])?
+        return emit_record_within(vals, id, slots, codes[0..n], serials, body, limit, mut out)
+    }
+    let codes: Vec<u64> = Vec.filled(n, 0u64)
+    let (serials, body) = record_codes(vals, id, slots, mut codes.view_of_mut())?
+    emit_record_within(vals, id, slots, codes.view_of(), serials, body, limit, mut out)
+}
+
 /// Encode one canonical record into out (cleared first). Empty slots write every value
 /// in order.
 priv fn put_record(vals: [OwnedVal], id: i64, slots: [Field], mut out: std.bytes.Bytes) fails { Error } {
-    out.clear()
-    let n = if slots.len == 0 { vals.len } else { slots.len }
-    let (serials, body) = (0u64, 0u64)
-    if n <= 32 {
-        let codes = [0u64; 32]
-        for i in 0..n {
-            let c = tr_code(vals, id, tr_field(vals, slots, i)?)?
-            codes[i] = c; serials += varint_len(c); body += serial_len(c)?
-        }
-        tr_emit_record(vals, id, slots, codes[0..n], serials, body, mut out)
-        return
-    }
-    let codes: Vec<u64> = Vec.with_capacity(n)
-    for i in 0..n {
-        let c = tr_code(vals, id, tr_field(vals, slots, i)?)?
-        codes.push(c); serials += varint_len(c); body += serial_len(c)?
-    }
-    tr_emit_record(vals, id, slots, codes.view_of(), serials, body, mut out)
+    if !put_record_within(vals, id, slots, std.u64.MAX, mut out)? { fail Error.ResourceLimit }
 }
 
 /// put_record of an index entry (key, rowid) whose key is an integer or NULL.
