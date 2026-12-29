@@ -18,10 +18,13 @@ blood-dev bench-scheduler-eval -- --list
 The runner is written in pure Blood (`runner/`, launched via `blood-dev bench-scheduler-eval`, zero Python required) and uses a single-threaded `poll` + `wait4(WNOHANG)` loop (zero helper threads per child, so tight `TasksMax` limits never fail mid-spawn or leak orphans). The benchmarks need `blood`, `go`, `rustc` with `cargo`, and `clang` (or `$CC`).
 A missing toolchain drops its rows, the report says which, and the exit status is 3.
 
+Pass launcher options (`--repo`, `--cgroup`, `--bin-dir`, `--blood`, `--blood-wrap`, `--skip-build`)
+before `--`, and pass runner options after `--`.
+
 | Option | Meaning |
 |---|---|
 | `--out FILE` | Write the JSON report (every run, raw) |
-| `--bin-dir DIR` | Build here (default: the system temp directory). A directory inside the repository is refused, symlinks resolved |
+| `--bin-dir DIR` | Build here (default: the system temp directory). Must be a real directory (not a symbolic link) outside and not containing the repository, owned by the current user and not group- or world-writable on POSIX |
 | `--runs N`, `--warmups N` | Timed and discarded runs per variant and row (default `6` and `1`). Fewer than 5 timed runs is a smoke test with no verdicts |
 | `--only w1,w5` | Run a subset |
 | `--rust auto\|rt\|std` | `auto` uses Tokio and Rayon when `cargo` can build them, else only the `std` flavor, and says why |
