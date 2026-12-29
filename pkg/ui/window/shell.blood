@@ -189,6 +189,64 @@ pub fn Window.set_title(sh: ui.Window, title: str) -> bool needs { ui.WindowHost
     ui.WindowHost.set_title(sh.core.host_handle(), bytes.view_of()) == 1u64
 }
 
+/// Presents a non-blocking native alert sheet attached to this window and returns its
+/// `AlertId`, later delivered in `ui.EV_ALERT` (`a = id.raw()`, `b = ui.ALERT_CONFIRM` or
+/// `ui.ALERT_CANCEL`, `mods = 0`). Delivered only as a raw `HostEvent` (not yet routed by
+/// `ui.app.Runner`). All four strings must be valid UTF-8 with no embedded NUL (`title` and
+/// `message` up to 4096 bytes, `confirm` and `cancel` up to 256 bytes), with `title`, `confirm`,
+/// and any `cancel: .Some(...)` non-empty. Miniaturized windows are accepted and deminiaturized.
+/// Returns `.None` when closed, headless, hidden (not miniaturized), non-keyable, off the main
+/// thread, inside a live-poll callback, busy with an undrained latched `EV_ALERT` completion (even
+/// when `replace` is `true`) or an active sheet (unless `replace` is `true` and the sheet is
+/// host-owned), given invalid text, or unsupported (Linux/Windows).
+pub fn Window.show_alert(sh: ui.Window, alert: ui.Alert) -> Option<ui.AlertId> needs { ui.WindowHost } {
+    provide { AlertHost.Live } { show_alert_with(sh.core.host_handle(), alert) }
+}
+
+priv service AlertHost {
+    fn show(
+        host: u64,
+        title: [u8],
+        message: [u8],
+        confirm: [u8],
+        cancel: [u8],
+        flags: u64,
+    ) -> u64
+}
+
+priv layer AlertHost.Live: AlertHost needs { ui.WindowHost } {
+    fn show(
+        host: u64,
+        title: [u8],
+        message: [u8],
+        confirm: [u8],
+        cancel: [u8],
+        flags: u64,
+    ) -> u64 {
+        ui.WindowHost.show_alert(host, title, message, confirm, cancel, flags)
+    }
+}
+
+priv fn show_alert_with(host: u64, alert: ui.Alert) -> Option<ui.AlertId> needs { AlertHost } {
+    if host == 0u64 || alert.title.is_empty() || alert.confirm.is_empty() { return .None }
+    let cancel: view str = match alert.cancel {
+        .Some(label) => {
+            if label.is_empty() { return .None }
+            label
+        }
+        .None => "",
+    }
+    let tok = AlertHost.show(
+        host,
+        alert.title,
+        alert.message,
+        alert.confirm,
+        cancel,
+        alert_flags(alert),
+    )
+    if tok >= 1u64 && tok <= 0x7FFF_FFFFu64 { ui.AlertId.from_raw(tok.to_i32()) } else { .None }
+}
+
 /// Updates the window's theme and syncs native chrome appearance; returns `true` when the native host applied it.
 @budget(max_heap_allocs: 0)
 pub fn Window.set_theme(mut sh: ui.Window, theme: ui.tokens.Theme) -> bool needs { ui.WindowHost } {
@@ -357,7 +415,6 @@ priv fn swap_shown(mut st: LiveRelayoutBox) {
     let old = move st.prev
     st.prev = move st.shown
     st.shown = move old
-    st.prev.bake_extra_group_alpha()
 }
 
 @budget(max_heap_allocs: 0)
@@ -476,6 +533,7 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
 priv fn can_live_relayout<Msg>(sh: ui.Window, w: ui.Scene<Msg>) -> bool {
     w.auto_confirm && !(w.pending is .Rebuild(_)) && !springing(w) && !w.needs_routes_step() && w.slab.v.decl.len() > 0u64
         && !w.slab.v.reads_viewport && !w.measure_host_changed(sh.host_text())
+        && !field_stops_host_changed(w.field_stop_cache, sh.host_text())
         && w.slab.v.decl.surfaces.len() == 0u64 && w.slab.shown.surfaces.len() == 0u64
         && w.input_pending_leave is .None
 }
@@ -639,7 +697,9 @@ pub fn LiveRelayoutPool.empty() -> ui.LiveRelayoutPool {
 }
 
 /// Opaque context handle passed to `WindowHost.poll_live` (`0` while unallocated, before the
-/// first `park` or after `close()`; stays non-zero after `unpark_last` empties the pool).
+/// first successful `park` of an eligible window or after `close()` succeeds on the owning
+/// thread; stays non-zero after `unpark_last` empties the pool and if `close()` is called
+/// from a non-owning thread).
 @budget(max_heap_allocs: 0)
 pub fn LiveRelayoutPool.box_id(p: ui.LiveRelayoutPool) -> u64 { p.box_id }
 
@@ -692,9 +752,10 @@ priv fn make_spare_live_box() -> LiveRelayoutBox {
     }
 }
 
-/// Swaps the 16 owned `Window`/`Scene` fields between `b` and `(sh, w)` while returning `b`'s
+/// Swaps the owned `Window`/`Scene` fields between `b` and `(sh, w)` while returning `b`'s
 /// metadata fields unchanged. Destructures `b` exhaustively so adding a field to
-/// `LiveRelayoutBox` forces both `park` and `unpark_last` to stay in sync.
+/// `LiveRelayoutBox` forces updating this helper (keeping owned fields in sync across `park`
+/// and `unpark_last`); callers still copy and reset the metadata fields individually.
 priv fn swap_live_box_owners<Msg>(
     move b: LiveRelayoutBox,
     mut sh: ui.Window,
@@ -815,6 +876,7 @@ pub fn LiveRelayoutPool.unpark_last<Msg>(mut p: ui.LiveRelayoutPool, mut sh: ui.
 }
 
 /// Registers face slot `face` (`ui.FACE_USER` or above) with family or font path `spec`.
+/// On Linux, `spec` also accepts bare `monospace`, `sans-serif`, `serif`, and `system-ui`.
 pub fn Window.font(mut sh: ui.Window, face: u8, spec: str, weight: u8) -> bool needs { ui.WindowHost } {
     if sh.core.host_handle() == 0u64 { return false }
     let bytes = ui.engine.shell_bytes(spec)
@@ -860,10 +922,13 @@ pub fn Window.upload_image(mut sh: ui.Window, rgba: [u8], w: u64, h: u64) -> ui.
 
 /// Replaces an uploaded image or allocates one when `id.is_none()`.
 /// Returns `ImageId.none()` for external slots. Use `Window.upload_external` for those.
+/// Replacing a slot right before unmount skips its `fade_exit` image ghost.
 pub fn Window.replace_image(mut sh: ui.Window, id: ui.ImageId, rgba: [u8], w: u64, h: u64) -> ui.ImageId needs { ui.WindowHost } {
     let host = sh.core.host_handle()
     if host == 0 || id.is_external() { return ui.ImageId.none() }
-    ui.ImageId { raw: ui.WindowHost.image(host, id.raw.to_u64(), rgba, w, h).to_u32() }
+    let out = ui.ImageId { raw: ui.WindowHost.image(host, id.raw.to_u64(), rgba, w, h).to_u32() }
+    note_window_image_write(mut sh.core, id, out)
+    out
 }
 
 /// Frees an uploaded image. Ignores external slots; use `Window.clear_external` to unbind one.
@@ -872,6 +937,7 @@ pub fn Window.release_image(mut sh: ui.Window, id: ui.ImageId) needs { ui.Window
     let host = sh.core.host_handle()
     if host == 0 || id.is_none() || id.is_external() { return }
     let _ = ui.WindowHost.release_image(host, id.raw.to_u64())
+    note_window_image_release(mut sh.core, id)
 }
 
 /// Captures the latest presented or offscreen-rendered frame to `path` as a PNG.
@@ -981,8 +1047,12 @@ pub fn Window.upload_external(mut sh: ui.Window, slot: ui.ExternalSlot, pixels: 
 }
 
 /// Binds a raw native texture handle to external slot `slot` (`MacUnsafeHost`, costs `Cap.Unsafe`).
+/// Always returns `false` on non-Darwin targets without referencing the macOS-only host symbol.
+/// `std.os.target() is .MacOs` covers all Darwin targets (including iOS, simulators, and
+/// Catalyst), where `blood_mac_set_external_texture` is not pruned.
 @budget(max_heap_allocs: 0)
 pub fn Window.bind_external(mut sh: ui.Window, slot: ui.ExternalSlot, source: ui.ExternalSource, object: u64, premultiplied: bool) -> bool needs { ui.WindowHost, ui.MacUnsafeHost } {
+    if !(std.os.target() is .MacOs) { return false }
     if sh.core.host_handle() == 0u64 || !sh.caps.has(ui.CAP_EXTERNAL_TEX) { return false }
     let kind: u64 = match source {
         ui.ExternalSource.MetalTexture => 0u64
@@ -1101,9 +1171,7 @@ pub fn Window.ime_commit(sh: ui.Window, mut out: [u8]) -> u64 needs { ui.WindowH
 @inline(always)
 @budget(max_heap_allocs: 0)
 priv fn overlay_rect_valid(r: ui.Rect) -> bool {
-    std.f32.is_finite(r.x) && std.f32.is_finite(r.y)
-        && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
-        && r.w > 0.0 && r.h > 0.0
+    ui.engine.finite_rect(r) && r.w > 0.0 && r.h > 0.0
 }
 
 @inline(always)
@@ -1130,6 +1198,17 @@ priv fn clip_rect_eq(a: ui.engine.ClipRect, b: ui.engine.ClipRect) -> bool {
     ar[0u64] == br[0u64] && ar[1u64] == br[1u64] && ar[2u64] == br[2u64] && ar[3u64] == br[3u64]
 }
 
+priv fn put_overlay_hit(mut dst: Vec<ui.engine.ClipRect>, prev_len: u64, ix: u64, r: ui.Rect) -> bool {
+    let cr = ui.engine.clip_rect(r)
+    if ix < prev_len {
+        if clip_rect_eq(dst[ix], cr) { return false }
+        dst[ix] = cr
+    } else {
+        dst.push(cr)
+    }
+    true
+}
+
 priv fn stage_overlay_hits(mut sh: ui.Window, decl: ui.engine.Decl, hits: [ui.engine.Hit]) {
     if !sh.caps.has(ui.CAP_LAYER_OVERLAY) { return }
     let prev_len = sh.overlay_hits.len()
@@ -1143,16 +1222,7 @@ priv fn stage_overlay_hits(mut sh: ui.Window, decl: ui.engine.Decl, hits: [ui.en
             if !h.overlay || !h.blocks || !overlay_rect_valid(h.at) { continue }
             if next_len >= ui.OVERLAY_HIT_CAP { break }
             if next_len <= 64u64 && overlay_rect_covered(sh.overlay_hits, next_len, h.at) { continue }
-            let cr = ui.engine.clip_rect(h.at)
-            if next_len < prev_len {
-                if !clip_rect_eq(sh.overlay_hits[next_len], cr) {
-                    sh.overlay_hits[next_len] = cr
-                    changed = true
-                }
-            } else {
-                sh.overlay_hits.push(cr)
-                changed = true
-            }
+            if put_overlay_hit(mut sh.overlay_hits, prev_len, next_len, h.at) { changed = true }
             next_len = next_len + 1u64
         }
         block_end = next_len
@@ -1167,16 +1237,7 @@ priv fn stage_overlay_hits(mut sh: ui.Window, decl: ui.engine.Decl, hits: [ui.en
             if block_end > 0u64 && block_end <= 64u64 && overlay_rect_covered(sh.overlay_hits, block_end, h.at) {
                 continue
             }
-            let cr = ui.engine.clip_rect(h.at)
-            if next_len < prev_len {
-                if !clip_rect_eq(sh.overlay_hits[next_len], cr) {
-                    sh.overlay_hits[next_len] = cr
-                    changed = true
-                }
-            } else {
-                sh.overlay_hits.push(cr)
-                changed = true
-            }
+            if put_overlay_hit(mut sh.overlay_hits, prev_len, next_len, h.at) { changed = true }
             next_len = next_len + 1u64
         }
     }

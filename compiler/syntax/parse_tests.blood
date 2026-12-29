@@ -1152,7 +1152,7 @@ test "parse_scoped_with_scratch matches parse_scoped across ok/error/empty and r
     let r_if = parse_scoped(ifs, "")?
     assert s_if.exprs.len() == r_if.exprs.len() && scratch.binds.len() == 0u64
     for i in 0u64..r_if.exprs.len() {
-        assert s_if.exprs[i].span.lo == r_if.exprs[i].span.lo && s_if.exprs[i].span.hi == r_if.exprs[i].span.hi
+        assert s_if.exprs[i].span == r_if.exprs[i].span
     }
     // Also verify if/else-if chain without trailing else.
     let no_else = "namespace p;\nfn g(x: u64) { if x == 1u64 { () } else if x == 2u64 { () } }\n"
@@ -1573,7 +1573,15 @@ test "a newline-leading is: field or label does not continue the prior expressio
     assert !expr_accepts("x is : 3")
 }
 
-priv fn pt_span_eq(a: TextSpan, b: TextSpan) -> bool { a.lo == b.lo && a.hi == b.hi }
+priv fn assert_skipped_block(skim: Surface, s_id: SurfaceExprId, full: Surface, f_id: SurfaceExprId) needs { std.r#test.Asserts } {
+    assert skim.exprs[s_id.index()].span == full.exprs[f_id.index()].span
+    let .Block { stmts, tail } = skim.exprs[s_id.index()].kind else {
+        std.r#test.fail_msg("expected skipped body Block")
+        return
+    }
+    assert stmts.len() == 0
+    assert tail is .None
+}
 
 test "ParseScratch.skip_bodies skips balanced fn, test, and prop bodies with exact spans" {
     let src = std.text.join([
@@ -1624,33 +1632,53 @@ test "ParseScratch.skip_bodies skips balanced fn, test, and prop bodies with exa
     assert skim.docs.len() == full.docs.len()
     for i in 0..full.items.len() {
         assert skim.items[i].name == full.items[i].name
-        assert pt_span_eq(skim.items[i].span, full.items[i].span)
-        assert pt_span_eq(skim.items[i].name_span, full.items[i].name_span)
+        assert skim.items[i].span == full.items[i].span
+        assert skim.items[i].name_span == full.items[i].name_span
         assert skim.items[i].head == full.items[i].head
     }
     for i in 0..full.members.len() {
         assert skim.members[i].name == full.members[i].name
-        assert pt_span_eq(skim.members[i].span, full.members[i].span)
-        assert pt_span_eq(skim.members[i].name_span, full.members[i].name_span)
+        assert skim.members[i].span == full.members[i].span
+        assert skim.members[i].name_span == full.members[i].name_span
     }
 
-    // Skipped fn and plain test bodies are empty Blocks carrying the exact `{ ... }` span.
-    let .Fn { body: f_body, .. } = full.items[3].kind else { assert false; return }
-    let .Fn { body: s_body, .. } = skim.items[3].kind else { assert false; return }
-    assert pt_span_eq(skim.exprs[s_body.index()].span, full.exprs[f_body.index()].span)
-    let .Block { stmts: s_stmts, tail: s_tail } = skim.exprs[s_body.index()].kind else { assert false; return }
-    assert s_stmts.len() == 0 && s_tail is .None
+    // Skipped fn, plain test, provide-wrapped test, prop, and member fn bodies are empty Blocks
+    // carrying the exact `{ ... }` span.
+    let .Fn { body: f_body, .. } = full.items[3].kind else { std.r#test.fail_msg("expected full fn"); return }
+    let .Fn { body: s_body, .. } = skim.items[3].kind else { std.r#test.fail_msg("expected skim fn"); return }
+    assert_skipped_block(skim, s_body, full, f_body)
 
-    let .Test { body: ft_body, .. } = full.items[8].kind else { assert false; return }
-    let .Test { body: st_body, .. } = skim.items[8].kind else { assert false; return }
-    assert pt_span_eq(skim.exprs[st_body.index()].span, full.exprs[ft_body.index()].span)
-    let .Block { stmts: st_stmts, tail: st_tail } = skim.exprs[st_body.index()].kind else { assert false; return }
-    assert st_stmts.len() == 0 && st_tail is .None
+    let .Test { body: ft_body, .. } = full.items[8].kind else { std.r#test.fail_msg("expected full test"); return }
+    let .Test { body: st_body, .. } = skim.items[8].kind else { std.r#test.fail_msg("expected skim test"); return }
+    assert_skipped_block(skim, st_body, full, ft_body)
 
     // `test "..." provide { ... } { ... }` skips the inner body while keeping the outer span.
-    let .Test { body: fp_body, .. } = full.items[9].kind else { assert false; return }
-    let .Test { body: sp_body, .. } = skim.items[9].kind else { assert false; return }
-    assert pt_span_eq(skim.exprs[sp_body.index()].span, full.exprs[fp_body.index()].span)
+    let .Test { body: fp_body, .. } = full.items[9].kind else { std.r#test.fail_msg("expected full provided test"); return }
+    let .Test { body: sp_body, .. } = skim.items[9].kind else { std.r#test.fail_msg("expected skim provided test"); return }
+    assert skim.exprs[sp_body.index()].span == full.exprs[fp_body.index()].span
+    let .Block { stmts: fp_stmts, tail: .Some(fp_tail) } = full.exprs[fp_body.index()].kind else { std.r#test.fail_msg("expected full provide wrapper"); return }
+    let .Block { stmts: sp_stmts, tail: .Some(sp_tail) } = skim.exprs[sp_body.index()].kind else { std.r#test.fail_msg("expected skim provide wrapper"); return }
+    assert fp_stmts.len() == 0
+    assert sp_stmts.len() == 0
+    let .Provide { body: fp_inner, .. } = full.exprs[fp_tail.index()].kind else { std.r#test.fail_msg("expected full Provide"); return }
+    let .Provide { body: sp_inner, .. } = skim.exprs[sp_tail.index()].kind else { std.r#test.fail_msg("expected skim Provide"); return }
+    assert_skipped_block(skim, sp_inner, full, fp_inner)
+
+    let .Test { body: fq_body, is_prop: fq_prop, .. } = full.items[10].kind else { std.r#test.fail_msg("expected full prop"); return }
+    let .Test { body: sq_body, is_prop: sq_prop, .. } = skim.items[10].kind else { std.r#test.fail_msg("expected skim prop"); return }
+    assert fq_prop
+    assert sq_prop
+    assert_skipped_block(skim, sq_body, full, fq_body)
+
+    let member_fns: u64 = 0
+    for i in 0..full.members.len() {
+        if full.members[i].kind is .Fn { body: fm_body, .. } {
+            let .Fn { body: sm_body, .. } = skim.members[i].kind else { std.r#test.fail_msg("expected skim member fn"); return }
+            assert_skipped_block(skim, sm_body, full, fm_body)
+            member_fns += 1
+        }
+    }
+    assert member_fns == 3
 
     // Full exprs/pats arenas are not populated or pre-reserved when skipping bodies.
     assert skim.exprs.len() < full.exprs.len() / 2u64

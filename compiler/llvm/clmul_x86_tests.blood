@@ -260,7 +260,8 @@ priv fn assert_cpuid_only_in_probe(asm: str) needs { std.test.Asserts } {
 test "target_has_pclmul matches verified x86-64 CPUs and explicit +pclmul and fails closed" {
     let lx = LlvmTarget.X86_64Linux
     for cpu in ["westmere", "sandybridge", "ivybridge", "haswell", "broadwell", "skylake",
-        "alderlake", "raptorlake", "gracemont", "znver1", "znver4", "znver5", "sapphirerapids"]
+        "alderlake", "raptorlake", "gracemont", "pantherlake", "grandridge", "clearwaterforest",
+        "bdver4", "knl", "knm", "znver1", "znver4", "znver5", "sapphirerapids", "diamondrapids"]
     {
         assert target_has_pclmul(lx, TargetCpuAttrs { cpu: cpu.clone() })
     }
@@ -278,8 +279,8 @@ test "target_has_pclmul matches verified x86-64 CPUs and explicit +pclmul and fa
     assert target_has_pclmul(lx, TargetCpuAttrs { cpu: "znver4", features: "-avx512f,-amx-tile" })
 
     for cpu in ["", "generic", "native", "x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4",
-        "core2", "nehalem", "corei7", "Haswell", "haswell+pclmul", "haswell+nopclmul",
-        "diamondrapids", "unknown-cpu"]
+        "core2", "penryn", "nehalem", "corei7", "atom", "bonnell", "btver1",
+        "Haswell", "haswell+pclmul", "haswell+nopclmul", "unknown-cpu"]
     {
         assert !target_has_pclmul(lx, TargetCpuAttrs { cpu: cpu.clone() })
     }
@@ -747,6 +748,13 @@ test "clmul_u64 dispatcher honors inline_never, slice/sret/trap, UnitLeaf, wasm,
         )
         ul.simd_isa = .X86Avx2
         ul.target_attrs = v3.clone()
+        let ul_ins = ul.clone()
+        ul_ins.leaf_emit = .InspectOnly
+        let ir_ins = emit_fn_unit(ul_ins)?
+        assert !ir_ins.contains("define available_externally ")
+        assert !ir_ins.contains("${onto_sym}.pclmul(")
+        assert !ir_ins.contains("${onto_sym}.sw(")
+        assert ir_ins.contains("declare hidden fastcc noundef i64 ${onto_sym}(")
         let ir_l = emit_fn_unit(ul)?
         let fold_l = sym_ident(fn_symbol(tsym(0x9505)))
         assert ir_l.contains("define available_externally fastcc noundef i64 ${onto_sym}(")

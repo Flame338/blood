@@ -1,17 +1,20 @@
 /// `bdev ci pkg-tests`: pure-Blood touched-package test selector and runner (`--all-reaching`),
-/// supporting `--targets`, `--all-pkgs`, `--max`, strict receipt & exit-status validation,
+/// supporting `--targets`, `--all-pkgs`, `--strict`, `--max`, strict receipt validation,
 /// refusal/missing-lib classification, GitHub Actions annotations, and isolated `--compare-base`
 /// worktree verification.
 namespace bdev;
 
-priv const CI_PKG_TESTS_USAGE: str = "usage: blood-dev ci pkg-tests --members FILE [--blood BIN] [--cache-dir DIR] [--compare-base] [--all-pkgs] [--targets] [--max N] [--root DIR] [BASE]\n\nSelects tests reaching touched workspace packages (excluding std, compiler, and compiler/*) and runs them\nvia `blood --json test --all-reaching`.\n\nOptions:\n  --members FILE   Newline-separated workspace member directories (required)\n  --blood BIN      Blood compiler binary (default: BLOOD env var or blood[.exe])\n  --cache-dir DIR  Explicit Blood cache directory (default: isolated temp cache; BLOOD_DB and BLOOD_CACHE_DIR ignored)\n  --compare-base   Re-run failures in a temporary detached worktree at BASE\n  --all-pkgs       Select every member in --members except std, compiler, and compiler/*\n  --targets        Print selected targets one per line and exit 0\n  --max N          Fail closed (exit 2) if reaching tests exceed N (default: unlimited)\n  --root DIR       Repository root (default: .)\n\nExit codes: 0 passed, 1 new failure, 2 usage/setup/fail-closed error.\n"
+priv const CI_PKG_TESTS_USAGE: str = "usage: blood-dev ci pkg-tests --members FILE [--blood BIN] [--cache-dir DIR] [--compare-base] [--all-pkgs] [--strict] [--targets] [--max N] [--root DIR] [BASE]\n\nSelects tests reaching touched workspace packages (excluding std, compiler, and compiler/*) and runs them\nvia `blood --json test --all-reaching`.\n\nOptions:\n  --members FILE   Newline-separated workspace member directories (required)\n  --blood BIN      Blood compiler binary (default: BLOOD env var or blood[.exe])\n  --cache-dir DIR  Explicit Blood cache directory (default: isolated temp cache; BLOOD_DB and BLOOD_CACHE_DIR ignored)\n  --compare-base   Re-run failures in a temporary detached worktree at BASE\n  --all-pkgs       Select every member in --members except std, compiler, and compiler/*\n  --strict         Treat missing optional C library/header refusals as failures (exit 1)\n  --targets        Print selected targets one per line and exit 0\n  --max N          Fail closed (exit 2) if reaching tests exceed N (default: unlimited)\n  --root DIR       Repository root (default: .)\n\nExit codes: 0 passed, 1 new failure, 2 usage/setup/fail-closed error.\n"
 
 /// Outcome classification for one row parsed from a `blood --json test` receipt.
-/// Execution failures (`ObservationFail`) are kept distinct from refusals (`RefusalFail`).
+/// Execution failures (`ObservationFail`) are kept distinct from refusals (`RefusalFail`), and
+/// runtime `Skipped` observations (`Skip`) stay distinct from missing optional C library/header
+/// refusals (`MissingLibSkip`) so `--strict` fails only the latter.
 @derive(std.Eq, std.Show, Copy)
 pub enum CiPkgOutcome {
     Pass,
     Skip,
+    MissingLibSkip,
     ObservationFail,
     RefusalFail,
 }
@@ -73,10 +76,9 @@ priv fn ci_pkg_byte_safe(b: u8) -> bool { kz_isword(b) || b == '.' || b == '/' |
 /// Workspace members explicitly permitted when a whole-member listing returns zero tests
 /// across the merged selection (0 listed tests, 0 skips, 0 failures). Any other whole member
 /// in a zero-result selection fails closed.
-pub const CI_PKG_ZERO_TEST_ALLOWLIST: [str; 3] = [
+pub const CI_PKG_ZERO_TEST_ALLOWLIST: [str; 2] = [
     "bench/compress",
     "bench/wasm/resolver-probe",
-    "pkg/bsqlite/oracle/acid",
 ]
 
 /// Structural path guard run on every diff entry before member filtering: rejects empty strings,
@@ -379,9 +381,22 @@ priv fn ci_pkg_obs_said(detail: str, err: str, out: str, stop: str) -> str {
     if stop.len > 0u64 { "test stopped with ${stop}" } else { "test failed" }
 }
 
+/// Decoding policy for [[parse_test_receipt]]. `List` and `StrictExec` apply `bdev ci pkg-tests`
+/// refusal classification and `--all-reaching` completeness; `ReportExec` reads the compiler's
+/// reduced `refusals[]` list and declared `passed`/`skipped` counts directly (verbatim, preserving
+/// multiplicity and avoiding name-based dedup) and permits `omitted > 0` or refusal-blocked
+/// unprepared choices so `bdev verify` can report failures from any valid receipt.
+@derive(std.Eq, std.Show, Copy)
+priv enum TestReceiptMode {
+    List,
+    StrictExec,
+    ReportExec,
+}
+
 priv fn ci_pkg_record_refusal(
     name: str,
     why: str,
+    mode: TestReceiptMode,
     mut rows: Vec<CiPkgRow>,
     mut unknown_targets: Vec<str>,
     mut seen_unknown: std.BTreeSet<str>,
@@ -389,17 +404,19 @@ priv fn ci_pkg_record_refusal(
     mut skipped: u64,
     mut refusal_failed: u64,
 ) {
-    if ci_pkg_is_unknown_target_why(why) && name.len() > 0 && seen_unknown.insert(name.clone()) {
-        unknown_targets.push(name.clone())
-    }
-    if why.contains("no matching tests") {
-        no_matching = true
-        return
-    }
-    if ci_pkg_is_missing_lib(why) {
-        rows.push(CiPkgRow { name: name.clone(), outcome: CiPkgOutcome.Skip, said: why.clone(), rerun: "" })
-        skipped += 1u64
-        return
+    if !(mode is .ReportExec) {
+        if ci_pkg_is_unknown_target_why(why) && name.len() > 0 && seen_unknown.insert(name.clone()) {
+            unknown_targets.push(name.clone())
+        }
+        if why.contains("no matching tests") {
+            no_matching = true
+            return
+        }
+        if ci_pkg_is_missing_lib(why) {
+            rows.push(CiPkgRow { name: name.clone(), outcome: CiPkgOutcome.MissingLibSkip, said: why.clone(), rerun: "" })
+            skipped += 1u64
+            return
+        }
     }
     rows.push(CiPkgRow { name: name.clone(), outcome: CiPkgOutcome.RefusalFail, said: why.clone(), rerun: "" })
     refusal_failed += 1u64
@@ -414,6 +431,12 @@ priv fn ci_pkg_record_refusal(
 /// non-null observations, and excludes refused choices (inline or in `refusals[]`) from
 /// `listed_names` so they are never re-executed or double-counted.
 pub fn ci_pkg_parse_receipt(json_text: str, is_list: bool) -> Result<CiPkgReceipt, str> {
+    parse_test_receipt(json_text, if is_list { .List } else { .StrictExec })
+}
+
+/// Shared `blood --json test` receipt decoder backing [[ci_pkg_parse_receipt]] and `bdev verify`.
+priv fn parse_test_receipt(json_text: str, mode: TestReceiptMode) -> Result<CiPkgReceipt, str> {
+    let is_list: bool = mode is .List
     if std.text.trim(json_text).len == 0u64 {
         return .Err("empty blood test receipt")
     }
@@ -490,7 +513,7 @@ pub fn ci_pkg_parse_receipt(json_text: str, is_list: bool) -> Result<CiPkgReceip
             return .Err("blood test receipt: ok=false disagrees with exit_code=0")
         }
     }
-    if decl_omitted is .Some(om) && om > 0u64 && !ok {
+    if !(mode is .ReportExec) && decl_omitted is .Some(om) && om > 0u64 && !ok {
         return .Err("blood test receipt omitted ${om} row(s) while ok=false")
     }
 
@@ -536,6 +559,8 @@ pub fn ci_pkg_parse_receipt(json_text: str, is_list: bool) -> Result<CiPkgReceip
     let unknown_targets: Vec<str> = []
     let seen_unknown: std.BTreeSet<str> = std.BTreeSet.new()
     let seen_refused: std.BTreeSet<str> = std.BTreeSet.new()
+    let is_report: bool = mode is .ReportExec
+    let inline_refused: u64 = 0u64
     let no_matching: bool = false
     let choice_count: u64 = 0u64
     let listed_ok: u64 = 0u64
@@ -558,10 +583,15 @@ pub fn ci_pkg_parse_receipt(json_text: str, is_list: bool) -> Result<CiPkgReceip
             .Err(e) => return .Err(e),
         }
         if refusal.len > 0u64 {
+            if is_report {
+                inline_refused += 1u64
+                continue
+            }
             if name.len() > 0 { let _ = seen_refused.insert(name.clone()) }
             ci_pkg_record_refusal(
                 name,
                 refusal,
+                mode,
                 mut rows,
                 mut unknown_targets,
                 mut seen_unknown,
@@ -599,6 +629,9 @@ pub fn ci_pkg_parse_receipt(json_text: str, is_list: bool) -> Result<CiPkgReceip
         let obs: std.json.DocNode = match ch.get("observation") {
             .Some(n) => {
                 if n.is_null() {
+                    if mode is .ReportExec && !ok && top_refusals.len() > 0u64 {
+                        continue
+                    }
                     return .Err("blood test receipt: choice '${name}' has null observation with empty refusal during execution")
                 }
                 if !n.is_object() {
@@ -629,12 +662,16 @@ pub fn ci_pkg_parse_receipt(json_text: str, is_list: bool) -> Result<CiPkgReceip
             .Err(e) => return .Err(e),
         }
         if stop == "Complete" {
-            if !in_top_refusal {
+            if is_report {
+                obs_passed += 1u64
+            } else if !in_top_refusal {
                 rows.push(CiPkgRow { name: name.clone(), outcome: CiPkgOutcome.Pass, said: "", rerun: "" })
                 obs_passed += 1u64
             }
         } else if stop == "Skipped" {
-            if !in_top_refusal {
+            if is_report {
+                obs_skipped += 1u64
+            } else if !in_top_refusal {
                 let said = ci_pkg_obs_said(detail, stderr_s, stdout_s, stop)
                 rows.push(CiPkgRow { name: name.clone(), outcome: .Skip, said, rerun: "" })
                 obs_skipped += 1
@@ -644,12 +681,15 @@ pub fn ci_pkg_parse_receipt(json_text: str, is_list: bool) -> Result<CiPkgReceip
             rows.push(CiPkgRow { name: name.clone(), outcome: CiPkgOutcome.ObservationFail, said, rerun })
             obs_failed += 1u64
         } else if stop == "Gap" || stop == "Drift" {
-            if !in_top_refusal {
+            if is_report {
+                inline_refused += 1u64
+            } else if !in_top_refusal {
                 if name.len() > 0 { let _ = seen_refused.insert(name.clone()) }
                 let said: str = ci_pkg_obs_said(detail, stderr_s, stdout_s, stop)
                 ci_pkg_record_refusal(
                     name,
                     said,
+                    mode,
                     mut rows,
                     mut unknown_targets,
                     mut seen_unknown,
@@ -691,10 +731,11 @@ pub fn ci_pkg_parse_receipt(json_text: str, is_list: bool) -> Result<CiPkgReceip
     for pair in top_refusals.view_of() {
         let name: str = pair.0
         let why: str = pair.1
-        if name.len() > 0 && seen_refused.contains(name) { continue }
+        if !is_report && name.len() > 0 && seen_refused.contains(name) { continue }
         ci_pkg_record_refusal(
             name,
             why,
+            mode,
             mut rows,
             mut unknown_targets,
             mut seen_unknown,
@@ -704,14 +745,28 @@ pub fn ci_pkg_parse_receipt(json_text: str, is_list: bool) -> Result<CiPkgReceip
         )
     }
 
-    if decl_passed != obs_passed {
-        return .Err("blood test receipt: 'passed' (${decl_passed}) does not match parsed passed observations (${obs_passed})")
+    if is_report {
+        if decl_passed > obs_passed {
+            return .Err("blood test receipt: 'passed' (${decl_passed}) exceeds parsed passed observations (${obs_passed})")
+        }
+        let pass_reclass: u64 = obs_passed - decl_passed
+        let skip_reclass: u64 = match decl_skipped {
+            .Some(ds) => if obs_skipped > ds { obs_skipped - ds } else { 0u64 },
+            .None => 0u64,
+        }
+        if inline_refused + pass_reclass + skip_reclass > top_refusals.len() {
+            return .Err("blood test receipt: refused or reclassified choices exceed refusals.len (${top_refusals.len()})")
+        }
+    } else {
+        if decl_passed != obs_passed {
+            return .Err("blood test receipt: 'passed' (${decl_passed}) does not match parsed passed observations (${obs_passed})")
+        }
+        if decl_skipped is .Some(declared_skipped) && declared_skipped < obs_skipped {
+            return .Err("blood test receipt: 'skipped' (${declared_skipped}) is less than parsed skipped observations (${obs_skipped})")
+        }
     }
     if decl_failed != obs_failed {
         return .Err("blood test receipt: 'failed' (${decl_failed}) does not match parsed failed observations (${obs_failed})")
-    }
-    if decl_skipped is .Some(declared_skipped) && declared_skipped < obs_skipped {
-        return .Err("blood test receipt: 'skipped' (${declared_skipped}) is less than parsed skipped observations (${obs_skipped})")
     }
     let total_failed: u64 = obs_failed + refusal_failed
     if ok && (total_failed > 0 || refusal_skipped > 0 || top_refusals.len() > 0) {
@@ -728,11 +783,11 @@ pub fn ci_pkg_parse_receipt(json_text: str, is_list: bool) -> Result<CiPkgReceip
         rows,
         unknown_targets,
         no_matching,
-        passed: obs_passed,
+        passed: if is_report { decl_passed } else { obs_passed },
         failed: total_failed,
         obs_failed,
         refusal_failed,
-        skipped: refusal_skipped + obs_skipped,
+        skipped: if mode is .ReportExec { decl_skipped ?? obs_skipped } else { refusal_skipped + obs_skipped },
         refusal_skipped,
     })
 }
@@ -846,7 +901,7 @@ pub fn ci_pkg_extract_preexisting_failures(base_rec: CiPkgReceipt) -> Vec<str> {
             CiPkgOutcome.ObservationFail => true,
             CiPkgOutcome.RefusalFail => !ci_pkg_is_unknown_target_why(row.said)
                 && !unknown_set.contains(row.name),
-            CiPkgOutcome.Pass | CiPkgOutcome.Skip => false,
+            CiPkgOutcome.Pass | CiPkgOutcome.Skip | CiPkgOutcome.MissingLibSkip => false,
         }
         if qualifies && seen_pre.insert(row.name.clone()) { pre.push(row.name.clone()) }
     }
@@ -1056,8 +1111,8 @@ pub fn ci_pkg_plan_batch_argvs(
     .Ok(argvs)
 }
 
-/// Returns every requested test name absent from `rows` (whether Pass, Skip, ObservationFail,
-/// or RefusalFail). Used after HEAD execution so a `-k=` filter can never silently omit a
+/// Returns every requested test name absent from `rows` (whether Pass, Skip, MissingLibSkip,
+/// ObservationFail, or RefusalFail). Used after HEAD execution so a `-k=` filter can never silently omit a
 /// listed reaching test.
 pub fn ci_pkg_missing_executed_names(requested: [str], rows: [CiPkgRow]) -> Vec<str> {
     let seen: std.BTreeSet<str> = std.BTreeSet.new()
@@ -1133,7 +1188,10 @@ priv fn ci_pkg_run_blood_batches(
     let total: CiPkgReceipt = ci_pkg_empty_receipt()
     let seen_listed: std.BTreeSet<str> = std.BTreeSet.new()
     let seen_unknown: std.BTreeSet<str> = std.BTreeSet.new()
-    let argvs: Vec<Vec<str>> = match ci_pkg_plan_batch_argvs(blood_bin, prefix_args, items, pass, VERIFY_CMDLINE_MAX_BYTES) {
+    // Keep Win32's 16 KiB command-line cap on Windows; use 128 KiB on POSIX (well under Linux's
+    // 2 MiB and macOS's 1 MiB ARG_MAX) so large `--list --all-reaching` queries stay in one call.
+    let max_bytes: u64 = if std.os.windows() { VERIFY_CMDLINE_MAX_BYTES } else { 131_072u64 }
+    let argvs: Vec<Vec<str>> = match ci_pkg_plan_batch_argvs(blood_bin, prefix_args, items, pass, max_bytes) {
         .Ok(a) => a,
         .Err(e) => return .Err(e),
     }
@@ -1209,7 +1267,7 @@ priv fn ci_pkg_check_base_failures(
     root_abs: str,
     base_oid: str,
     failed_names: [str],
-) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys } {
+) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let tmp: str = match ci_make_temp_dir("bdev-pkg-base") {
         .Ok(d) => d,
         .Err(e) => return .Err(e),
@@ -1286,7 +1344,7 @@ priv fn ci_pkg_check_base_failures(
 
 /// Builds a child `blood` environment pinned to `cache_dir`, dropping ambient `BLOOD_DB` and
 /// replacing any inherited `BLOOD_CACHE_DIR`, with `BLOOD_TOOLCHAIN=local` and color disabled.
-priv fn ci_pkg_blood_env(move cache_dir: str) -> Vec<str> needs { std.sys.ProcSys } {
+priv fn ci_pkg_blood_env(move cache_dir: str) -> Vec<str> needs { std.sys.Env } {
     env_with_overrides(
         ["BLOOD_DB", "FORCE_COLOR", "CLICOLOR_FORCE"],
         ["BLOOD_CACHE_DIR", "BLOOD_TOOLCHAIN", "NO_COLOR"],
@@ -1353,12 +1411,13 @@ priv fn ci_pkg_list_with_fallback(
 }
 
 /// Runs `bdev ci pkg-tests`.
-pub fn run_ci_pkg_tests(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
+pub fn run_ci_pkg_tests(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let members_file: Option<str> = .None
     let blood_opt: Option<str> = .None
     let cache_dir_arg: Option<str> = .None
     let compare_base: bool = false
     let all_pkgs: bool = false
+    let strict: bool = false
     let targets_only: bool = false
     let max_tests: Option<u64> = .None
     let root: str = "."
@@ -1393,6 +1452,9 @@ pub fn run_ci_pkg_tests(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.
             i += 1u64
         } else if tok == "--all-pkgs" {
             all_pkgs = true
+            i += 1u64
+        } else if tok == "--strict" {
+            strict = true
             i += 1u64
         } else if tok == "--targets" {
             targets_only = true
@@ -1636,14 +1698,32 @@ pub fn run_ci_pkg_tests(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.
         let seen_listed: std.BTreeSet<str> = ci_pkg_str_set(listed.listed_names.view_of())
         let seen_unknown: std.BTreeSet<str> = ci_pkg_str_set(listed.unknown_targets.view_of())
         ci_pkg_merge_receipt(mut listed, mut seen_listed, mut seen_unknown, cat_listed)
+        for cp in cat_picked {
+            if !picked.contains(cp) {
+                picked.push(cp.clone())
+            }
+        }
     }
     let names: Vec<str> = listed.listed_names
-    let extra_skipped: u64 = listed.skipped
-    let extra_fails: Vec<CiPkgRow> = []
-    for r in listed.rows {
-        if ci_pkg_outcome_is_fail(r.outcome) { extra_fails.push(r.clone()) }
+    let name_log: CiPkgNameLog = if all_pkgs {
+        .Omit
+    } else if (std.sys.Env.var("GITHUB_ACTIONS") ?? "") == "true" {
+        .Grouped
+    } else {
+        .Plain
     }
-    if names.len() == 0u64 && extra_fails.len() == 0u64 {
+    ci_pkg_log_selection(picked.view_of(), names.view_of(), name_log)
+    let extra_skipped: u64 = if strict { listed.skipped - listed.refusal_skipped } else { listed.skipped }
+    let extra_fails: Vec<CiPkgRow> = []
+    let strict_missing: Vec<CiPkgRow> = []
+    for r in listed.rows {
+        if ci_pkg_outcome_is_fail(r.outcome) {
+            extra_fails.push(r.clone())
+        } else if strict && r.outcome is .MissingLibSkip {
+            strict_missing.push(r.clone())
+        }
+    }
+    if names.len() == 0u64 && extra_fails.len() == 0u64 && strict_missing.len() == 0u64 {
         let rc: u8 = ci_write_out("${extra_skipped} tests use what changed: passed=0 failed=0 skipped=${extra_skipped} failing-before=0\n")
         ci_pkg_cleanup_head_tmp(head_tmp)
         return rc
@@ -1687,7 +1767,11 @@ pub fn run_ci_pkg_tests(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.
     let failed_rows: Vec<CiPkgRow> = []
     for r in extra_fails { failed_rows.push(r.clone()) }
     for r in run_rec.rows {
-        if ci_pkg_outcome_is_fail(r.outcome) { failed_rows.push(r.clone()) }
+        if ci_pkg_outcome_is_fail(r.outcome) {
+            failed_rows.push(r.clone())
+        } else if strict && r.outcome is .MissingLibSkip {
+            strict_missing.push(r.clone())
+        }
     }
     let pre_existing: Vec<str> = []
     if compare_base && failed_rows.len() > 0u64 {
@@ -1723,10 +1807,75 @@ pub fn run_ci_pkg_tests(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.
             let _ = ci_write_out("${ci_pkg_format_annotation("error", r.name, r.said, r.rerun)}\n")
         }
     }
+    // Missing optional C libs/headers under --strict are never excused by --compare-base.
+    for r in strict_missing {
+        new_failed += 1u64
+        let _ = ci_write_out("${ci_pkg_format_annotation("error", r.name, r.said, r.rerun)}\n")
+    }
     let passed: u64 = run_rec.passed
-    let skipped: u64 = run_rec.skipped + extra_skipped
+    let run_skipped: u64 = if strict { run_rec.skipped - run_rec.refusal_skipped } else { run_rec.skipped }
+    let skipped: u64 = run_skipped + extra_skipped
     let total: u64 = passed + new_failed + skipped + failing_before
     let _ = ci_write_out("${total} tests use what changed: passed=${passed} failed=${new_failed} skipped=${skipped} failing-before=${failing_before}\n")
     ci_pkg_cleanup_head_tmp(head_tmp)
     if new_failed > 0u64 { 1u8 } else { 0u8 }
+}
+
+/// Maximum number of selected test names printed to stderr on a non-`--all-pkgs` run.
+priv const CI_PKG_LOG_MAX_NAMES: u64 = 200u64
+
+@derive(Copy)
+priv enum CiPkgNameLog {
+    Omit,
+    Plain,
+    Grouped,
+}
+
+/// Logs picked targets and, per `mode`, up to [[CI_PKG_LOG_MAX_NAMES]] selected test names to
+/// stderr so stdout stays reserved for annotations and the summary line.
+priv fn ci_pkg_log_selection(picked: [(str, str)], names: [str], mode: CiPkgNameLog) needs { std.sys.Stdio } {
+    let targets_line: str = "blood-dev ci pkg-tests: picked ${picked.len} target(s):"
+    for p in picked {
+        targets_line.push(" ")
+        targets_line.push(if mode is .Grouped { ci_pkg_escape_grouped(p.0) } else { bdev_escape_diag(p.0) })
+    }
+    std.sys.Stdio.eprintln(targets_line)
+    if mode is .Omit {
+        std.sys.Stdio.eprintln("blood-dev ci pkg-tests: selected ${names.len} test(s) (names omitted under --all-pkgs)")
+        return
+    }
+    if names.len == 0u64 {
+        std.sys.Stdio.eprintln("blood-dev ci pkg-tests: selected 0 test(s)")
+        return
+    }
+    let shown: u64 = if names.len > CI_PKG_LOG_MAX_NAMES { CI_PKG_LOG_MAX_NAMES } else { names.len }
+    if mode is .Grouped {
+        std.sys.Stdio.eprintln("::group::blood-dev ci pkg-tests: selected ${names.len} test(s)")
+    } else {
+        std.sys.Stdio.eprintln("blood-dev ci pkg-tests: selected ${names.len} test(s):")
+    }
+    for i in 0u64..shown {
+        if mode is .Grouped {
+            std.sys.Stdio.eprintln(ci_pkg_format_grouped_name(names[i]))
+        } else {
+            std.sys.Stdio.eprintln("  ${bdev_escape_diag(names[i])}")
+        }
+    }
+    if names.len > shown {
+        std.sys.Stdio.eprintln("  ... (${names.len - shown} more test(s) omitted)")
+    }
+    if mode is .Grouped {
+        std.sys.Stdio.eprintln("::endgroup::")
+    }
+}
+
+/// Escapes terminal hazards and breaks legacy `##[` markers for `.Grouped` CI log lines.
+priv fn ci_pkg_escape_grouped(text: str) -> str {
+    std.text.replace(bdev_escape_diag(text), "##[", "# #[")
+}
+
+/// Formats one selected test name inside a `.Grouped` CI log block with a `  - ` prefix so trimmed
+/// lines cannot start with `::`.
+priv fn ci_pkg_format_grouped_name(name: str) -> str {
+    "  - ${ci_pkg_escape_grouped(name)}"
 }

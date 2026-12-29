@@ -56,6 +56,13 @@ test "ci_host_parse_manifest validates syntax, enforces LC_ALL=C order, and matc
     assert ci_host_parse_manifest("a_tests.blood\tany\tstd/?*.blood\n", "m") is .Err(_)
     assert ci_host_parse_manifest("a_tests.blood\tany\tstd/[ab].blood\n", "m") is .Err(_)
     assert ci_host_parse_manifest("a_tests.blood\tbsd\tstd/**\n", "m") is .Err(_)
+    // Non-segment `**` diverges from Git's `:(glob)` and must be rejected; whole-segment `**` passes.
+    for bad in ["site/**highlight.ts", "compiler/lint/**_tests.blood", "std/foo**", "std/***/a.blood", "**a.blood", "a**"] {
+        assert ci_host_parse_manifest("a_tests.blood\tany\t${bad}\n", "m") is .Err(_)
+    }
+    for good in ["**", "**/a.blood", "std/**", "site/**/highlight.ts", "std/sys/**/*tls_roots*.blood"] {
+        assert ci_host_parse_manifest("a_tests.blood\tany\t${good}\n", "m") is .Ok(_)
+    }
 }
 
 test "ci_host_has_std_copy_call handles interpolations, bare-CR comments, r# idents, .fn, and vertical ws" {
@@ -108,39 +115,56 @@ test "ci_select_reaching_targets expands package.blood, treats nested workspace.
         CiSelectDiffEntry { deleted: false, path: "pkg/ui/tokens/package.blood" },
         CiSelectDiffEntry { deleted: false, path: "docs/my example.blood" },
     ]
-    let targets: Vec<str> = match ci_select_reaching_targets(diff_mod, head) {
+    let targets: CiSelectTargets = match ci_select_reaching_targets(diff_mod, head) {
         .Ok(v) => v,
-        .Err(_) => { assert false; [] },
+        .Err(_) => { assert false; CiSelectTargets { direct: [], manifest_expanded: [] } },
     }
-    assert targets.len() == 3u64
-    assert ci_vec_contains(targets.view_of(), "compiler/foo/workspace.blood")
-    assert ci_vec_contains(targets.view_of(), "pkg/core/lib.blood")
-    assert ci_vec_contains(targets.view_of(), "pkg/ui/tokens/tokens.blood")
-    assert !ci_vec_contains(targets.view_of(), "pkg/ui/tokens/sub/child.blood")
+    assert targets.direct.len() == 1u64
+    assert ci_vec_contains(targets.direct.view_of(), "compiler/foo/workspace.blood")
+    assert targets.manifest_expanded.len() == 2u64
+    assert ci_vec_contains(targets.manifest_expanded.view_of(), "pkg/core/lib.blood")
+    assert ci_vec_contains(targets.manifest_expanded.view_of(), "pkg/ui/tokens/tokens.blood")
+    assert !ci_vec_contains(targets.manifest_expanded.view_of(), "pkg/ui/tokens/sub/child.blood")
+
+    // A source file edited alongside its own `package.blood` stays in `direct`, not `manifest_expanded`.
+    let diff_both: [CiSelectDiffEntry; 2] = [
+        CiSelectDiffEntry { deleted: false, path: "pkg/core/package.blood" },
+        CiSelectDiffEntry { deleted: false, path: "pkg/core/lib.blood" },
+    ]
+    let both_targets: CiSelectTargets = match ci_select_reaching_targets(diff_both, head) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; CiSelectTargets { direct: [], manifest_expanded: [] } },
+    }
+    assert both_targets.direct.len() == 1u64 && both_targets.direct[0u64] == "pkg/core/lib.blood"
+    assert both_targets.manifest_expanded.len() == 0u64
+
+    // Single-file scoped entry for cross-package `std.cli` bash completion PTY test.
+    assert ci_select_in_scope("pkg/pty/cli_bash_complete_tests.blood")
+    assert !ci_select_in_scope("pkg/pty/other_tests.blood")
 
     let diff_none: [CiSelectDiffEntry; 2] = [
         CiSelectDiffEntry { deleted: true, path: "compiler/foo/workspace.blood" },
         CiSelectDiffEntry { deleted: false, path: "compiler/foo/foo_tests.blood" },
     ]
-    let empty_targets: Vec<str> = match ci_select_reaching_targets(diff_none, head) {
+    let empty_targets: CiSelectTargets = match ci_select_reaching_targets(diff_none, head) {
         .Ok(v) => v,
-        .Err(_) => { assert false; [] },
+        .Err(_) => { assert false; CiSelectTargets { direct: [], manifest_expanded: [] } },
     }
-    assert empty_targets.len() == 0u64
+    assert empty_targets.direct.len() == 0u64 && empty_targets.manifest_expanded.len() == 0u64
 
     // U+1FA78 source-file alias paths (raw UTF-8 or octal-quoted) fail closed before extension skip.
     let diff_alias: [CiSelectDiffEntry; 1] = [
         CiSelectDiffEntry { deleted: false, path: "std/crypto/x.\u{1FA78}" },
     ]
     assert ci_select_reaching_targets(diff_alias, head) is .Err(_)
-    assert ci_select_plan(diff_alias, head, "tools/ci-host-test-inputs.tsv", [], [], CiHostOs.Linux, false, .None, .None) is .Err(_)
+    assert ci_select_plan(diff_alias, head, "tools/ci-host-test-inputs.tsv", [], [], [], CiHostOs.Linux, false, .None, .None) is .Err(_)
     assert ci_is_source_ext_alias("std/crypto/x.\\360\\237\\251\\270")
 
     // Prefix expansion over `pkg/verify/` never selects `pkg/verify/tests/package.blood`.
     let diff_ver: [CiSelectDiffEntry; 1] = [
         CiSelectDiffEntry { deleted: false, path: "pkg/verify/lib.blood" },
     ]
-    let p_ver: CiSelectPlan = match ci_select_plan(diff_ver, head, "tools/ci-host-test-inputs.tsv", [], [], CiHostOs.Linux, false, .None, .None) {
+    let p_ver: CiSelectPlan = match ci_select_plan(diff_ver, head, "tools/ci-host-test-inputs.tsv", [], [], [], CiHostOs.Linux, false, .None, .None) {
         .Ok(p) => p,
         .Err(_) => { assert false; CiSelectPlan { selected: [], missing_manifest_tests: [], trimmed_files: 0u64, trimmed_from_depth: 0u64 } },
     }
@@ -185,7 +209,7 @@ test "ci_select_plan covers reverse-cone parity, own_full toggle, deleted ancest
         CiListedChoice { name: "d3a", path: "compiler/drive_core/snippet_tests.blood", depth: 3u64 },
         CiListedChoice { name: "d3b", path: "std/sys/fs/tree_tests.blood", depth: 3u64 },
     ]
-    let p_full: CiSelectPlan = match ci_select_plan(diff1, head, "tools/ci-host-test-inputs.tsv", rules.view_of(), choices1, CiHostOs.Linux, false, .None, .None) {
+    let p_full: CiSelectPlan = match ci_select_plan(diff1, head, "tools/ci-host-test-inputs.tsv", rules.view_of(), choices1, [], CiHostOs.Linux, false, .None, .None) {
         .Ok(p) => p,
         .Err(_) => { assert false; CiSelectPlan { selected: [], missing_manifest_tests: [], trimmed_files: 0u64, trimmed_from_depth: 0u64 } },
     }
@@ -196,7 +220,7 @@ test "ci_select_plan covers reverse-cone parity, own_full toggle, deleted ancest
     assert !ci_vec_contains(p_full.selected.view_of(), "compiler/query/foo_tests.blood")
     assert p_full.trimmed_files == 0u64
 
-    let p_cap: CiSelectPlan = match ci_select_plan(diff1, head, "tools/ci-host-test-inputs.tsv", rules.view_of(), choices1, CiHostOs.Linux, false, .None, .Some(5u64)) {
+    let p_cap: CiSelectPlan = match ci_select_plan(diff1, head, "tools/ci-host-test-inputs.tsv", rules.view_of(), choices1, [], CiHostOs.Linux, false, .None, .Some(5u64)) {
         .Ok(p) => p,
         .Err(_) => { assert false; CiSelectPlan { selected: [], missing_manifest_tests: [], trimmed_files: 0u64, trimmed_from_depth: 0u64 } },
     }
@@ -204,24 +228,46 @@ test "ci_select_plan covers reverse-cone parity, own_full toggle, deleted ancest
     assert p_cap.trimmed_files == 2u64 && p_cap.trimmed_from_depth == 3u64
     assert !ci_vec_contains(p_cap.selected.view_of(), "std/sys/fs/tree_tests.blood")
 
-    // Editing root `compiler/package.blood` stays subject to `--max-files` instead of forcing every compiler test.
-    let diff_cp: [CiSelectDiffEntry; 1] = [CiSelectDiffEntry { deleted: false, path: "compiler/package.blood" }]
-    let p_cp: CiSelectPlan = match ci_select_plan(diff_cp, head, "tools/ci-host-test-inputs.tsv", [], [], CiHostOs.Linux, false, .None, .Some(5u64)) {
+    // Editing root `compiler/package.blood` budgets manifest-expanded depth-1 sibling choices under
+    // `--max-files` while keeping mandatory hits and directly edited files' depth-1 siblings.
+    let diff_cp: [CiSelectDiffEntry; 3] = [
+        CiSelectDiffEntry { deleted: false, path: "compiler/package.blood" },
+        CiSelectDiffEntry { deleted: false, path: "compiler/drive/test_run/exec/run.blood" },
+        CiSelectDiffEntry { deleted: false, path: "pkg/ui/terminal/kitty_transfer.c" },
+    ]
+    let direct_cp: [CiListedChoice; 1] = [
+        CiListedChoice { name: "dc", path: "compiler/drive/test_run/dirty_cohort_tests.blood", depth: 1u64 },
+    ]
+    let manifest_cp: [CiListedChoice; 6] = [
+        CiListedChoice { name: "dc_dup", path: "compiler/drive/test_run/dirty_cohort_tests.blood", depth: 1u64 },
+        CiListedChoice { name: "m1", path: "compiler/drive/cli/rewrite/replace_tests.blood", depth: 1u64 },
+        CiListedChoice { name: "m2", path: "compiler/drive/std_sysroot/std_sysroot_tests.blood", depth: 1u64 },
+        CiListedChoice { name: "m3", path: "compiler/drive_core/snippet_tests.blood", depth: 1u64 },
+        CiListedChoice { name: "m4", path: "compiler/llvm/body/surviving_parent_tests.blood", depth: 1u64 },
+        CiListedChoice { name: "m5", path: "std/sys/fs/tree_tests.blood", depth: 1u64 },
+    ]
+    let p_cp: CiSelectPlan = match ci_select_plan(diff_cp, head, "tools/ci-host-test-inputs.tsv", rules.view_of(), direct_cp, manifest_cp, CiHostOs.Linux, false, .None, .Some(4u64)) {
         .Ok(p) => p,
         .Err(_) => { assert false; CiSelectPlan { selected: [], missing_manifest_tests: [], trimmed_files: 0u64, trimmed_from_depth: 0u64 } },
     }
+    assert p_cp.selected.len() == 4u64
+    assert ci_vec_contains(p_cp.selected.view_of(), "compiler/codegen/hot_sizes_tests.blood")
+    assert ci_vec_contains(p_cp.selected.view_of(), "pkg/ui/terminal/kitty_transfer_tests.blood")
+    assert ci_vec_contains(p_cp.selected.view_of(), "compiler/drive/test_run/dirty_cohort_tests.blood")
+    assert ci_vec_contains(p_cp.selected.view_of(), "compiler/drive/cli/rewrite/replace_tests.blood")
     assert !ci_vec_contains(p_cp.selected.view_of(), "compiler/llvm/body/surviving_parent_tests.blood")
+    assert p_cp.trimmed_files == 4u64 && p_cp.trimmed_from_depth == 1u64
 
     let diff_own: [CiSelectDiffEntry; 2] = [
         CiSelectDiffEntry { deleted: false, path: "compiler/own/check.blood" },
         CiSelectDiffEntry { deleted: false, path: "compiler/own/borrow_tests.blood" },
     ]
-    let p_own_on: CiSelectPlan = match ci_select_plan(diff_own, head, "tools/ci-host-test-inputs.tsv", rules.view_of(), [], CiHostOs.Linux, false, .None, .None) {
+    let p_own_on: CiSelectPlan = match ci_select_plan(diff_own, head, "tools/ci-host-test-inputs.tsv", rules.view_of(), [], [], CiHostOs.Linux, false, .None, .None) {
         .Ok(p) => p,
         .Err(_) => { assert false; CiSelectPlan { selected: [], missing_manifest_tests: [], trimmed_files: 0u64, trimmed_from_depth: 0u64 } },
     }
     assert ci_vec_contains(p_own_on.selected.view_of(), "compiler/own/borrow_tests.blood")
-    let p_own_dedup: CiSelectPlan = match ci_select_plan(diff_own, head, "tools/ci-host-test-inputs.tsv", rules.view_of(), [], CiHostOs.Linux, true, .None, .None) {
+    let p_own_dedup: CiSelectPlan = match ci_select_plan(diff_own, head, "tools/ci-host-test-inputs.tsv", rules.view_of(), [], [], CiHostOs.Linux, true, .None, .None) {
         .Ok(p) => p,
         .Err(_) => { assert false; CiSelectPlan { selected: [], missing_manifest_tests: [], trimmed_files: 0u64, trimmed_from_depth: 0u64 } },
     }
@@ -231,7 +277,7 @@ test "ci_select_plan covers reverse-cone parity, own_full toggle, deleted ancest
         CiSelectDiffEntry { deleted: false, path: "compiler/query/foo_tests.blood" },
         CiSelectDiffEntry { deleted: true, path: "compiler/llvm/body/deep/removed.blood" },
     ]
-    let p_del: CiSelectPlan = match ci_select_plan(diff_del, head, "tools/ci-host-test-inputs.tsv", rules.view_of(), [], CiHostOs.Linux, false, .None, .None) {
+    let p_del: CiSelectPlan = match ci_select_plan(diff_del, head, "tools/ci-host-test-inputs.tsv", rules.view_of(), [], [], CiHostOs.Linux, false, .None, .None) {
         .Ok(p) => p,
         .Err(_) => { assert false; CiSelectPlan { selected: [], missing_manifest_tests: [], trimmed_files: 0u64, trimmed_from_depth: 0u64 } },
     }
@@ -242,7 +288,7 @@ test "ci_select_plan covers reverse-cone parity, own_full toggle, deleted ancest
         CiListedChoice { name: "win", path: "./compiler\\drive\\test_run\\dirty_cohort_tests.blood", depth: 1u64 },
         CiListedChoice { name: "far", path: "std/sys/fs/tree_tests.blood", depth: 1000000000u64 },
     ]
-    let p_sparse: CiSelectPlan = match ci_select_plan(diff1, head, "tools/ci-host-test-inputs.tsv", rules.view_of(), sparse, CiHostOs.Linux, false, .None, .Some(3u64)) {
+    let p_sparse: CiSelectPlan = match ci_select_plan(diff1, head, "tools/ci-host-test-inputs.tsv", rules.view_of(), sparse, [], CiHostOs.Linux, false, .None, .Some(3u64)) {
         .Ok(p) => p,
         .Err(_) => { assert false; CiSelectPlan { selected: [], missing_manifest_tests: [], trimmed_files: 0u64, trimmed_from_depth: 0u64 } },
     }
@@ -250,7 +296,8 @@ test "ci_select_plan covers reverse-cone parity, own_full toggle, deleted ancest
     assert p_sparse.trimmed_files == 1u64 && p_sparse.trimmed_from_depth == 1000000000u64
 
     let bad_ch: [CiListedChoice; 1] = [CiListedChoice { name: "x", path: "", depth: 1u64 }]
-    assert ci_select_plan(diff1, head, "tools/ci-host-test-inputs.tsv", rules.view_of(), bad_ch, CiHostOs.Linux, false, .None, .None) is .Err(_)
+    assert ci_select_plan(diff1, head, "tools/ci-host-test-inputs.tsv", rules.view_of(), bad_ch, [], CiHostOs.Linux, false, .None, .None) is .Err(_)
+    assert ci_select_plan(diff1, head, "tools/ci-host-test-inputs.tsv", rules.view_of(), [], bad_ch, CiHostOs.Linux, false, .None, .None) is .Err(_)
 }
 
 test "ci_pkg_parse_receipt keeps distinct-path duplicates, omitted path as empty, and prunes seen_refused" {
@@ -288,21 +335,22 @@ test "ci_select_eval_coverage counts unmapped non-covered test files and flags m
         "std/s_tests.blood",
         "pkg/ui/terminal/t_tests.blood",
     ])
-    let rules: Vec<CiHostRule> = match ci_host_parse_manifest(
-        "compiler/missing_tests.blood\tany\tstd/**\nstd/s_tests.blood\tany\tstd/**\n",
-        "m.tsv",
-    ) {
-        .Ok(r) => r,
-        .Err(_) => { assert false; [] },
-    }
-    let choices: [CiListedChoice; 1] = [
+    // Directory inventory includes a standalone suite `compiler/b_tests.blood` and an inline-test
+    // file `compiler/inline.blood` that are NOT in `selected_paths`; both must count as unmapped.
+    let expected_choices: [CiListedChoice; 3] = [
         CiListedChoice { name: "a", path: "compiler/a_tests.blood", depth: 0u64 },
+        CiListedChoice { name: "b", path: "compiler/b_tests.blood", depth: 0u64 },
+        CiListedChoice { name: "inl", path: "compiler/inline.blood", depth: 0u64 },
     ]
-    let rep: CiCoverageReport = match ci_select_eval_coverage(head, rules.view_of(), choices) {
+    let selected: [str; 2] = ["compiler/a_tests.blood", "std/s_tests.blood"]
+    let missing: [str; 1] = ["compiler/missing_tests.blood"]
+    let rep: CiCoverageReport = match ci_select_eval_coverage(head, expected_choices, selected, missing) {
         .Ok(r) => r,
         .Err(_) => { assert false; return },
     }
-    assert rep.unmapped_compiler.len() == 1u64 && rep.unmapped_compiler[0u64] == "compiler/b_tests.blood"
+    assert rep.unmapped_compiler.len() == 2u64
+    assert rep.unmapped_compiler[0u64] == "compiler/b_tests.blood"
+    assert rep.unmapped_compiler[1u64] == "compiler/inline.blood"
     assert rep.unmapped_std.len() == 0u64
     assert rep.unmapped_terminal.len() == 1u64 && rep.unmapped_terminal[0u64] == "pkg/ui/terminal/t_tests.blood"
     assert rep.missing_manifest_tests.len() == 1u64 && rep.missing_manifest_tests[0u64] == "compiler/missing_tests.blood"
@@ -340,6 +388,12 @@ test "live tools/ci-host-test-inputs.tsv is strictly sorted and covers host, dee
         assert ci_vec_contains(obj_hits.view_of(), "compiler/emit/cache_key_prop_tests.blood")
         assert ci_vec_contains(obj_hits.view_of(), "compiler/drive/build/ref_swap_tests.blood")
         assert ci_vec_contains(obj_hits.view_of(), "compiler/drive/build/incremental_diff_tests.blood")
+        for lh in ["compiler/bir/layout_hash.blood", "compiler/bir/layout_hash/scc.blood"] {
+            assert ci_vec_contains(ci_host_match_rules(rules.view_of(), CiHostOs.Linux, [lh.clone()]).view_of(), "compiler/emit/cache_key_prop_tests.blood")
+        }
+        for comp in ["std/cli/complete.blood", "std/cli/complete/bash.blood"] {
+            assert ci_vec_contains(ci_host_match_rules(rules.view_of(), CiHostOs.Linux, [comp.clone()]).view_of(), "pkg/pty/cli_bash_complete_tests.blood")
+        }
         assert ci_vec_contains(ci_host_match_rules(rules.view_of(), CiHostOs.Linux, ["compiler/eval/value.blood"]).view_of(), "compiler/drive/vm_chars_const_e2e_tests.blood")
 
         // Cross-platform TLS roots: editing any platform file selects all three suites regardless of graph edges.
@@ -354,7 +408,7 @@ test "live tools/ci-host-test-inputs.tsv is strictly sorted and covers host, dee
 
 test "run_ci_select_tests e2e: valid receipts, coverage check, U+1FA78 refusal, shallow fallback, 0-decl walk, and root checks" {
     if std.os.windows() { return }
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
         let dir: str = match ci_make_temp_dir("bdev-select-e2e") {
             .Ok(d) => d,
             .Err(_) => { assert false; return },
@@ -403,12 +457,21 @@ test "run_ci_select_tests e2e: valid receipts, coverage check, U+1FA78 refusal, 
         assert run_ci_select_tests(["--root", repo.clone(), "--blood", mock_blood.clone(), "--max-files", "0", "HEAD~1", "HEAD"]) == 2u8
         assert run_ci_select_tests(["--root", repo.clone(), "--blood", mock_blood.clone(), "--check-coverage", "HEAD~1"]) == 2u8
 
-        // Live `--check-coverage` passes cleanly when compiler + manifest account for all test files.
+        // Live `--check-coverage` passes cleanly when production-target reachability + manifest
+        // account for all test files, and fails when a directory-listed suite is unreachable from
+        // production targets (`--all-reaching`).
         let cov_out: str = match ci_select_exec(["--root", repo.clone(), "--blood", mock_blood.clone(), "--check-coverage"]) {
             .Ok(o) => o,
             .Err(_) => { assert false; "" },
         }
-        assert cov_out.contains("live test coverage ratchet (compiler=0<=6 std=0<=1 pkg/ui/terminal=0<=0)")
+        assert cov_out.contains("live test coverage ratchet (compiler=0<=${CI_SELECT_MAX_UNMAPPED_COMPILER} std=0<=${CI_SELECT_MAX_UNMAPPED_STD} pkg/ui/terminal=0<=${CI_SELECT_MAX_UNMAPPED_TERMINAL})")
+        let mock_cov: str = "${dir}/mock-cov"
+        let mock_cov_src: str = "#!/bin/sh\ncase \" $$* \" in\n  *\" --all-reaching \"*)\n    for a in \"$$@\"; do case \"$$a\" in */) exit 9 ;; esac; done\n    printf '{\"ok\":true,\"listing\":true,\"listed\":1,\"picked\":1,\"passed\":0,\"failed\":0,\"refused\":0,\"choices\":[{\"name\":\"dc\",\"path\":\"compiler/drive/test_run/dirty_cohort_tests.blood\",\"depth\":1,\"refusal\":\"\"}],\"refusals\":[]}\\n'\n    ;;\n  *)\n    printf '{\"ok\":true,\"listing\":true,\"listed\":2,\"picked\":2,\"passed\":0,\"failed\":0,\"refused\":0,\"choices\":[{\"name\":\"dc\",\"path\":\"compiler/drive/test_run/dirty_cohort_tests.blood\",\"depth\":0,\"refusal\":\"\"},{\"name\":\"orphan\",\"path\":\"pkg/ui/terminal/orphan_tests.blood\",\"depth\":0,\"refusal\":\"\"}],\"refusals\":[]}\\n'\n    ;;\nesac\n"
+        assert ci_write_executable(mock_cov, mock_cov_src) is .Ok(_)
+        match ci_select_exec(["--root", repo.clone(), "--blood", mock_cov, "--check-coverage"]) {
+            .Err(msg) => assert msg.contains("pkg/ui/terminal/orphan_tests.blood"),
+            .Ok(_) => assert false,
+        }
 
         // Full selection succeeds (exit 0) and emits exact sorted reverse-dep + host-manifest paths.
         assert run_ci_select_tests(["--root", repo.clone(), "--blood", mock_blood.clone(), "--os", "linux", "HEAD~1", "HEAD"]) == 0u8

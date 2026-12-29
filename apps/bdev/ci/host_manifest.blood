@@ -51,11 +51,21 @@ priv fn ci_host_glob_byte_ok(b: u8) -> bool {
 
 /// Validates one comma-separated glob pattern from `input_roots`, reusing
 /// `ci_pkg_path_no_traversal` plus `[A-Za-z0-9._/*-]` character allowlisting (rejecting `?`,
-/// `[`, `]`, `!`, `:`, and `\` so patterns match Git's `:(glob)` semantics identically).
+/// `[`, `]`, `!`, `:`, and `\`) and permitting `**` only as a complete path segment (`**`,
+/// `**/...`, `.../**`, `.../**/...`) so recursive globs agree with Git's `:(glob)` pathspecs.
+/// Unlike Git's `:(glob)` (which also treats a bare existing directory as a prefix),
+/// `ci_host_glob_exec` matches file paths only, so directory roots must end in `/**`.
 priv fn ci_host_root_valid(root: str) -> bool {
     if !ci_pkg_path_no_traversal(root) { return false }
-    for i in 0u64..root.len() {
-        if !ci_host_glob_byte_ok(root.byte(i)) { return false }
+    let n: u64 = root.len()
+    for i in 0u64..n {
+        let b: u8 = root.byte(i)
+        if !ci_host_glob_byte_ok(b) { return false }
+        if b == '*' && i + 1u64 < n && root.byte(i + 1u64) == '*' {
+            let left_ok: bool = i == 0u64 || root.byte(i - 1u64) == '/'
+            let right_ok: bool = i + 2u64 == n || root.byte(i + 2u64) == '/'
+            if !left_ok || !right_ok { return false }
+        }
     }
     true
 }

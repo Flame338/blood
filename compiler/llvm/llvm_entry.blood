@@ -2,9 +2,9 @@
 /// arena, the call, printing or settling the result, and the exits an uncaught failure takes.
 /// The exit an uncaught failure takes is the wrapper's whole contract, stated once here: every
 /// stream is flushed first (`fflush` of them all), then stdout is redirected onto stderr
-/// (`dup2`) so the error name and the failure trace land on stderr, and the process ends in
+/// (`dup2`) so the error name lands on stderr, and the process ends in
 /// `_exit(1)` — stdio is flushed by hand on that path and no atexit cleanup runs; drops
-/// already happened during the unwind and the trace reports their count. Checked at the IR level
+/// already happened during the unwind. Checked at the IR level
 /// in `compiler/llvm/llvm_unit_entry_tests.blood` and `compiler/llvm/llvm_unit_rt_tests.blood`.
 namespace compiler;
 
@@ -56,7 +56,7 @@ pub fn check_entry_ty_name(m: BirModule, ty: u32) -> str {
 }
 
 // Ending a program on a result enum: split the entry's or a C callback's
-// result, and the cold exit that prints an uncaught error and its trace, then exits 1.
+// result, and the cold exit that prints an uncaught error's name, then exits 1.
 
 /// `%fs_tag`, the variant index (variant payload offsets are computed per arm in `result_field_ptr`). Returns
 /// the tagged enum when it has one; a shared-niche result (`fails -> str`,
@@ -178,6 +178,7 @@ priv fn push_fail_exit(mut out: str, m: BirModule, mut memo: EmitMemo, mut glue:
         out.push("\n")
     }
     out.push("  ]\n")
+    let glue_ops: Vec<std.Flags8<TypeGlueOp>> = Vec.new()
     let glue_idx = GlueInternIndex {}
     for v in 1..result.variants.len() {
         push_ir_label_id(mut out, "fs_err_", v)
@@ -187,7 +188,7 @@ priv fn push_fail_exit(mut out: str, m: BirModule, mut memo: EmitMemo, mut glue:
         let fty: u32 = result.variants[v].fields[0].ty
         if owns_buf(m, fty, mut memo.abi) {
             let p = result_field_ptr(mut out, m, mut memo.abi, "%res", v, payload)?
-            let gid = intern_glue_indexed(mut glue, mut glue_idx, m, mut memo.abi, fty)
+            let gid = intern_glue_indexed(mut glue, mut glue_ops, mut glue_idx, m, mut memo.abi, fty, std.Flags8.all<TypeGlueOp>())
             let tag = memo_glue_tag(m, memo, gid, fty)?
             out.push("  call void @__blood_drop_${tag}(ptr nonnull $p)\n")
         }

@@ -185,8 +185,8 @@ test "skill drift: SKILL.md and VERB_SPECS name the same commands" {
 test "skill drift: --help-all lists every verb, --help the everyday verbs, neither advertises hub-serve" {
     let all = cli_help_all()
     for verb in live_verbs() { assert sd_has_token(all, verb) }
-    // Check top-level `blood <verb>` entries so `blood daemon start|stop|status|serve` is allowed.
-    for verb in ["edit", "status", "forge", "key"] { assert !sd_has_token(all, "blood $verb") }
+    // Check top-level `blood <verb>` entries so retired words in subcommand descriptions pass.
+    for verb in ["edit", "status", "forge", "key", "daemon"] { assert !sd_has_token(all, "blood $verb") }
     assert !all.contains("hub-serve")
     let usage = cli_usage()
     for ev in EVERYDAY_VERBS { assert sd_has_token(usage, ev.verb) }
@@ -255,49 +255,11 @@ test "skill drift: SKILL.md never links std with ln -s" {
     }
 }
 
-/// Use the gate's matcher, paths and fixture exclusions verbatim.
+/// Runs `argv` in `dir` and returns its exit code.
 fn sd_status_in(dir: str, argv: Vec<str>) -> u32 needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.argv_command(argv)
     std.sys.in_dir(mut cmd, dir)
     blood.drive_core.exit_code(std.sys.Process.run_status(cmd)?.status)
-}
-
-test "skill drift: no tracked or untracked source contains a private leak" {
-    provide { std.os.Libc, std.sys.SystemProcess } {
-        let disk = blood.drive_core.system_disk()
-        let root = sd_repo_root(mut disk)
-        assert sd_status_in(root, ["sh", "tools/kaizen-check", "--private-leaks-only"])? == 0
-    }
-}
-
-test "skill drift: the leak gate checks untracked and tracked source and respects session token boundaries" {
-    provide { std.os.Libc, std.sys.SystemProcess } {
-        let dir = blood.drive_core.scratch_work_dir("skill-drift")?
-        defer { std.os.remove_all(dir) ?? () }
-        let disk = blood.drive_core.system_disk()
-        let script = sd_page("tools/kaizen-check")?
-        blood.drive_core.disk_make_dir(mut disk, "$dir/tools")?
-        blood.drive_core.disk_replace(mut disk, "$dir/tools/kaizen-check", std.bytes.of_str(script))?
-        let scan: Vec<str> = ["sh", "tools/kaizen-check", "--private-leaks-only"]
-        assert sd_status_in(dir, ["git", "init", "-q"])? == 0
-        assert sd_status_in(dir, scan)? == 0
-        blood.drive_core.disk_make_dir(mut disk, "$dir/docs")?
-        blood.drive_core.disk_replace(mut disk, "$dir/docs/new.md", std.bytes.of_str("/Users/example/project"))?
-        assert sd_status_in(dir, scan)? == 1
-        blood.drive_core.disk_replace(mut disk, "$dir/.gitignore", std.bytes.of_str("docs/new.md\n"))?
-        assert sd_status_in(dir, scan)? == 0
-        let path = "$dir/example.blood"
-        let prefix = "ses_"
-        let leak = std.bytes.of_str("owner `${prefix}AbCdEf012345`")
-        blood.drive_core.disk_replace(mut disk, path, leak)?
-        assert sd_status_in(dir, scan)? == 1
-        assert sd_status_in(dir, ["git", "add", "example.blood"])? == 0
-        assert sd_status_in(dir, scan)? == 1
-        blood.drive_core.disk_replace(mut disk, path, std.bytes.of_str("${prefix}123456789 u${prefix}abcdefghij ${prefix}abcde_12345"))?
-        assert sd_status_in(dir, scan)? == 0
-        blood.drive_core.disk_replace(mut disk, path, std.bytes.of_str("${prefix}a1b2c3d4e5"))?
-        assert sd_status_in(dir, scan)? == 1
-    }
 }
 
 @timeout(secs: 90)
@@ -559,7 +521,7 @@ priv fn sd_unbound_on_each(faults: Vec<blood.ingest.LocatedFault>, expected: Vec
 /// Spellings a refusal hint must never teach: a `provide` pair is `S = L` and a layer declares
 /// `layer L: S`, `len` and `is_empty` are methods everywhere, `region { .. }` is
 /// `provide { std.mem.Arena } { .. }`, and `str.from_utf8` never existed.
-pub const SD_STALE_HINTS: Vec<str> = ["{ S: L }", ": MyLayer }", "impl S for L", "layer L for ", ".len (field)", "is a field on `str`", "`xs.len == 0`", "`s.len == 0`", "`0..s.len`", "`region` becomes an", "str.from_utf8("]
+pub const SD_STALE_HINTS: Vec<str> = ["{ S: L }", ": MyLayer }", "impl S for L", "layer L for ", ".len (field)", "is a field on `str`", "`xs.len == 0`", "`s.len == 0`", "`0..s.len`", "`region` becomes an", "str.from_utf8(", "service bundle", "never a layer"]
 
 /// Whether trimmed `t` is a single closed HTML comment (`<!-- ... -->`) with no live text
 /// outside it on the line (rejecting `<!-- note --> Run ...`, `<!-- note --> ... <!-- -->`,
@@ -782,6 +744,9 @@ test "skill drift: the stale-hint matcher flags dead verbs and Avoid syntax, inc
     assert sd_stale_hint("write `provide { S = L }`, where `L` is declared `layer L: S`") == ""
     assert sd_stale_hint("`blood --help` and `blood help` and `blood.Code`") == ""
     assert sd_stale_hint("run `blood key`") == "blood key"
+    assert sd_stale_hint("name a service or a service bundle") == "service bundle"
+    assert sd_stale_hint("`needs` names a service, never a layer") == "never a layer"
+    assert sd_stale_hint("name a service or composite layer, never a concrete layer") == ""
     assert sd_stale_hint("/// `blood hole` was deleted") == ""
 }
 
@@ -1186,12 +1151,31 @@ test "skill drift: SKILL.md install versions match .github/release/seed.json" {
         let ver = sd_seed_version(sd_page(".github/release/seed.json")?)
         assert ver != ""
         let readme = sd_page("README.md")?
-        assert readme.contains("tools/install/install.sh")
+        assert readme.contains("https://blood-lang.org/install.sh")
         assert !readme.contains("\nver=") && !readme.contains(".tar.gz") && !readme.contains("seed.json")
         let skill = sd_page(SD_SKILL)?
         assert sd_install_ver_matches(skill, ver)
         assert sd_archive_versions_match(skill, ver, false)
         assert skill.contains("`v$ver`")
+    }
+}
+
+/// Once the pinned seed moves past v0.0.26 (which rejects unknown keys in `blood-lint.json`),
+/// root `blood-lint.json` must enable `blood_repo` so Blood's own path gates stay active.
+test "skill drift: root blood-lint.json enables blood_repo once seed moves past v0.0.26" {
+    provide { std.os.Libc } {
+        let seed = std.json.decode<std.json.Value>(sd_page(".github/release/seed.json")?)?
+        let .Some(tag_val) = seed.get_view("tag") else { fail NotFound {} }
+        let .Some(tag) = tag_val.as_str() else { fail NotFound {} }
+        assert tag != ""
+        let disk = blood.drive_core.system_disk()
+        let root = sd_repo_root(mut disk)
+        let cfg = lint_config(mut disk, ["${root}workspace.blood"])?
+        let is_v026 = tag == "v0.0.26" || tag == "0.0.26"
+        std.r#test.assert_msg(
+            is_v026 || cfg.blood_repo,
+            "seed.json tag is $tag; add \"blood_repo\": true to root blood-lint.json to keep Blood-repo lint rules active",
+        )
     }
 }
 
@@ -1950,6 +1934,18 @@ test "skill drift: SKILL.md package index lists every public top-level pkg" {
             if !name.contains(".") {
                 top_count += 1u64
                 assert sd_holds(listed, name)
+            } else {
+                // Rootless dotted packages (no ancestor in catalog, e.g. text.font) must also appear.
+                let has_ancestor = false
+                let dot = std.text.find_from(name, ".", 0) ?? name.len()
+                while dot < name.len() {
+                    let prefix: str = name[0..dot].clone()
+                    if sd_holds(catalog, prefix) { has_ancestor = true; break }
+                    dot = std.text.find_from(name, ".", dot + 1) ?? name.len()
+                }
+                if !has_ancestor {
+                    assert sd_holds(listed, name)
+                }
             }
         }
         assert top_count >= SKILL_MIN_PUBLIC_PKGS

@@ -893,10 +893,14 @@ priv fn build_map_doc(report: MapReport) -> blood.diag.HumanDoc {
     if report.modules.len() > 0 {
         sections.push(.Rows { heading: "modules", rows: [map_module_row(module, "") for module in report.modules] })
     }
-    if report.deps.len() > 0 {
+    if report.deps.len() > 0 || report.deps_total > 0 {
         let rows: Vec<blood.diag.ReportRow> = [
-            blood.diag.ReportRow { label: "${edge.from} -> ${edge.to}", right: "${edge.count}" } for edge in report.deps
+            blood.diag.ReportRow { label: "${edge.from} -> ${edge.to}", right: "${edge.count}" }
+            for edge in report.deps
         ]
+        if map_deps_omitted_line(report) is .Some(line) {
+            rows.push(blood.diag.ReportRow { label: line })
+        }
         sections.push(.Rows { heading: "deps", rows })
     }
     if report.cycles.len() > 0 {
@@ -1155,27 +1159,6 @@ priv fn build_profile_doc(
         badge: if exit_code == 0 { "" } else { "exit $exit_code" },
         tone: if exit_code == 0 { .Neutral } else { .Error },
         sections,
-    }
-}
-
-/// Build a Scalpel `HumanDoc.Report` for `blood daemon status`.
-priv fn build_daemon_status_doc(status: DaemonStatus) -> blood.diag.HumanDoc {
-    let uptime = blood.diag.format_duration_ns(std.u64.saturating_mul(status.uptime_ms, 1_000_000))
-    let facts: Vec<blood.diag.ReportFact> = [
-        blood.diag.ReportFact { key: "pid", value: "${status.pid}" },
-        blood.diag.ReportFact { key: "uptime", value: uptime },
-        blood.diag.ReportFact { key: "requests", value: "${status.requests}" },
-        blood.diag.ReportFact { key: "slots", value: "${status.slot_count}" },
-        blood.diag.ReportFact { key: "memory", value: blood.diag.format_bytes_human(status.rss_bytes) },
-        blood.diag.ReportFact { key: "sessions", value: "${view_count_word(status.session_hits, "hit", "hits")} / ${view_count_word(status.session_misses, "miss", "misses")}" },
-        blood.diag.ReportFact { key: "caches", value: "${view_count_word(status.cache_hits, "hit", "hits")} / ${view_count_word(status.cache_misses, "miss", "misses")}" },
-        blood.diag.ReportFact { key: "entries", value: "${status.cache_retained} retained · ${status.cache_discarded} discarded · ${status.cache_evicted} evicted" },
-    ]
-    .Report {
-        title: "daemon",
-        badge: "running",
-        tone: .Ok,
-        sections: [.Facts(facts)],
     }
 }
 

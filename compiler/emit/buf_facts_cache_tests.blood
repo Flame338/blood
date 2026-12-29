@@ -15,7 +15,10 @@ priv fn emit_buf_facts_try_load_scoped(
     let no_def = Map.new<blood.ingest.Lineage, blood.link.UnitId>()
     let no_memo = Map.new<blood.Hash, blood.link.UnitId>()
     let maps = BufFactsNodeMaps { idx_of_id: no_idx, by_def: no_def, by_memo: no_memo, has_maps: false }
-    emit_buf_facts_try_load_scoped_in(path, objs_dir, graph_key, graph, table, id_order, uhashes, maps)
+    let no_dead = Set.new<blood.link.UnitId>()
+    emit_buf_facts_try_load_scoped_in(
+        path, objs_dir, graph_key, graph, table, no_dead, id_order, uhashes, maps,
+    )
 }
 
 priv fn bfct_hash(n: u64) -> blood.Hash {
@@ -501,7 +504,7 @@ priv fn bfct_run_prop(workers: u64) -> (Vec<(blood.link.UnitId, u64)>, Vec<u64>,
                 blood.link.DecodedClosed { function: ed_buf_mutator_fn(false), types: [], refs, process: blood.link.ProcessUse.Absent }
             }
         }
-        let (_, ridx) = emit_buf_unit_facts(dec, false, idx_of_id)
+        let (_, ridx) = emit_buf_unit_facts(dec, false, idx_of_id, Set.new())
         let defs = compiler.buf_fresh_defs(dec.function)
         ref_idxs.push(move ridx)
         fresh_defs.push(move defs)
@@ -687,6 +690,7 @@ test "emit_direct_plan_release_leaves suppresses cross-shard leaves under LTO ex
     ]
     let (plan, base_inp, _, _) = ed_buf_build_plan(target, compiler.RtMode.Program, blood.drive_core.EmitPurpose.Release, entries, 0u64)?
     let rl_off = emit_direct_plan_release_leaves(plan, mut base_inp)?
+    assert rl_off.leaf_emit is .Emit
     assert rl_off.leaf_pool.len() > 0u64
     assert rl_off.leaf_idxs_by_bucket.len() > 0u64
     assert (rl_off.digests_by_bucket.lookup(ShardBucket.body(0u8)) ?? []).len() > 0u64
@@ -703,6 +707,7 @@ test "emit_direct_plan_release_leaves suppresses cross-shard leaves under LTO ex
     for cc_lto in [cc_thin, cc_full] {
         base_inp.cc = cc_lto.clone()
         let rl_lto = emit_direct_plan_release_leaves(plan, mut base_inp)?
+        assert rl_lto.leaf_emit is .InspectOnly
         assert rl_lto.leaf_pool.len() == 0u64
         assert rl_lto.leaf_idxs_by_bucket.len() == 0u64
         assert rl_lto.digests_by_bucket.len() == 0u64
@@ -737,6 +742,7 @@ test "emit_direct_plan_release_leaves suppresses cross-shard leaves under LTO ex
     base_inp.cc = CcIdentity { version: "test", target: target.clone(), flags: ["-flto=thin"] }
     base_inp.export_units = [exp_id]
     let rl_exp = emit_direct_plan_release_leaves(plan, mut base_inp)?
+    assert rl_exp.leaf_emit is .InspectOnly
     assert rl_exp.leaf_idxs_by_bucket.contains(ShardBucket.body(0u8))
     assert (rl_exp.digests_by_bucket.lookup(ShardBucket.body(0u8)) ?? []) == (rl_off.digests_by_bucket.lookup(ShardBucket.body(0u8)) ?? [])
     assert !rl_exp.leaf_idxs_by_bucket.contains(ShardBucket.body(1u8)) && !rl_exp.leaf_idxs_by_bucket.contains(ShardBucket.body(2u8))
@@ -761,6 +767,59 @@ test "emit_direct_plan_release_leaves suppresses cross-shard leaves under LTO ex
         assert (rl_unknown.digests_by_bucket.lookup(b) ?? []) == (rl_exp.digests_by_bucket.lookup(b) ?? [])
     }
     assert blood.codec.pack(rl_unknown.recipe) == blood.codec.pack(rl_exp.recipe)
+}
+
+test "Release LTO export bucket omits available_externally leaves while keeping pure-leaf @export wrappers" {
+    let target = blood.drive_core.host_target_triple()
+    let plain_id = blood.link.unit_id_symbol(compiler.symbol_hash(compiler.public_symbol("demo.bfct_lto_plain")))
+    let exp_a_id = blood.link.unit_id_symbol(compiler.symbol_hash(compiler.public_symbol("demo.bfct_lto_exp_a")))
+    let exp_b_id = blood.link.unit_id_symbol(compiler.symbol_hash(compiler.public_symbol("demo.bfct_lto_exp_b")))
+    let leaf_id = blood.link.unit_id_symbol(compiler.symbol_hash(compiler.public_symbol("demo.bfct_lto_leaf")))
+    let plain_h = ed_hash(14150u64)
+    let exp_a_h = ed_hash(14151u64)
+    let exp_b_h = ed_hash(14152u64)
+    let leaf_h = ed_hash(14153u64)
+    let leaf_u = ed_u64_fn_unit("demo.bfct_lto_leaf", 14153u64, ed_u64_const_fn(42u64, true), [blood.UnitRef.Here], [Option.Some(leaf_h)], [Option.Some(blood.link.DefRef.Unit { id: leaf_id })])?
+    let plain_u = ed_u64_fn_unit("demo.bfct_lto_plain", 14150u64, ed_u64_call_fn(1u32), [blood.UnitRef.Here, blood.UnitRef.Here], [Option.Some(plain_h), Option.Some(leaf_h)], [Option.Some(blood.link.DefRef.Unit { id: plain_id }), Option.Some(blood.link.DefRef.Unit { id: leaf_id })])?
+    let fa = ed_u64_call_fn(1u32); fa.export_name = Option.Some("c_bfct_lto_a")
+    let fb = ed_u64_call_fn(1u32); fb.export_name = Option.Some("c_bfct_lto_b")
+    let exp_a_u = ed_u64_fn_unit("demo.bfct_lto_exp_a", 14151u64, fa, [blood.UnitRef.Here, blood.UnitRef.Here], [Option.Some(exp_a_h), Option.Some(leaf_h)], [Option.Some(blood.link.DefRef.Unit { id: exp_a_id }), Option.Some(blood.link.DefRef.Unit { id: leaf_id })])?
+    let exp_b_u = ed_u64_fn_unit("demo.bfct_lto_exp_b", 14152u64, fb, [blood.UnitRef.Here, blood.UnitRef.Here], [Option.Some(exp_b_h), Option.Some(leaf_h)], [Option.Some(blood.link.DefRef.Unit { id: exp_b_id }), Option.Some(blood.link.DefRef.Unit { id: leaf_id })])?
+    let entries: Vec<(DirectFnUnit, u8, blood.link.CalleeAbi)> = [
+        (plain_u, 0u8, ed_u64_abi(plain_id)),
+        (exp_a_u, 0u8, ed_u64_abi(exp_a_id)),
+        (exp_b_u, 0u8, ed_u64_abi(exp_b_id)),
+        (leaf_u, 1u8, ed_u64_abi(leaf_id)),
+    ]
+    let s0 = "shard_${ShardBucket.body(0u8).label()}"
+    let (plan, inp_off, _, _) = ed_buf_build_plan(target, compiler.RtMode.Program, blood.drive_core.EmitPurpose.Release, entries.clone(), 0u64)?
+    let (ep_off, _, _) = emit_direct_cold_plan(plan, mut inp_off, true)?
+    let off_ir = for u in ep_off.units { if u.name == s0 { break u.ir.clone() } } else { "" }
+    assert off_ir.contains("define available_externally fastcc noundef i64 ")
+
+    let (p_thin, inp_thin, _, _) = ed_buf_build_plan(target, compiler.RtMode.Program, blood.drive_core.EmitPurpose.Release, entries.clone(), 0u64)?
+    inp_thin.cc = CcIdentity { version: "test", target: target.clone(), flags: ["-flto=thin"] }
+    inp_thin.export_units = [exp_a_id, exp_b_id]
+    let (ep_thin, _, _) = emit_direct_cold_plan(p_thin, mut inp_thin, true)?
+    let (p_full, inp_full, _, _) = ed_buf_build_plan(target, compiler.RtMode.Program, blood.drive_core.EmitPurpose.Release, entries.clone(), 0u64)?
+    inp_full.cc = CcIdentity { version: "test", target: target.clone(), flags: ["-flto=full"] }
+    inp_full.export_units = [exp_a_id, exp_b_id]
+    let (ep_full, _, _) = emit_direct_cold_plan(p_full, mut inp_full, true)?
+    for ep_lto in [ep_thin, ep_full] {
+        let lto_ir = for u in ep_lto.units { if u.name == s0 { break u.ir.clone() } } else { "" }
+        assert !lto_ir.contains("define available_externally ")
+        assert lto_ir.contains("declare hidden fastcc noundef i64 ")
+        assert lto_ir.contains("@c_bfct_lto_a(") && lto_ir.contains("@c_bfct_lto_b(")
+        assert !lto_ir.contains("call void @__blood_export_enter(")
+    }
+
+    // Without export_units, LTO suppresses the leaf so both wrappers fall back to framed entry.
+    let (p_none, inp_none, _, _) = ed_buf_build_plan(target, compiler.RtMode.Program, blood.drive_core.EmitPurpose.Release, entries, 0u64)?
+    inp_none.cc = CcIdentity { version: "test", target: target.clone(), flags: ["-flto=thin"] }
+    let (ep_none, _, _) = emit_direct_cold_plan(p_none, mut inp_none, true)?
+    let none_ir = for u in ep_none.units { if u.name == s0 { break u.ir.clone() } } else { "" }
+    assert !none_ir.contains("define available_externally ")
+    assert std.text.count(none_ir, "call void @__blood_export_enter(") == 2u64
 }
 
 test "emit_collect_export_units reads export_name from signatures without decoding bodies" {
@@ -1244,4 +1303,99 @@ test "emit_direct_global_buf_facts_cached patches acyclic lowered clean masks an
             ?? return assert false
         bfst_assert_facts_eq(got_m2, want_m2)
     }
+}
+
+test "release leaf plan propagates closed-world never_static to mirrored leaves and keys caller shard" {
+    let target = blood.drive_core.host_target_triple()
+    let k_id = blood.link.unit_id_content(ed_hash(9860))
+    let callee_id = blood.link.unit_id_symbol(compiler.symbol_hash(compiler.public_symbol("blood.demo.leaf_ns_callee")))
+    let caller_id = blood.link.unit_id_symbol(compiler.symbol_hash(compiler.public_symbol("blood.demo.leaf_ns_caller")))
+    let static_id = blood.link.unit_id_symbol(compiler.symbol_hash(compiler.public_symbol("blood.demo.leaf_ns_static")))
+    let callee_u = ed_buf_unit("blood.demo.leaf_ns_callee", 9861, ed_buf_mutator_fn(false), [
+        Option.Some(blood.link.DefRef.Unit { id: callee_id }),
+    ])?
+    let caller_u = ed_buf_unit("blood.demo.leaf_ns_caller", 9862, ed_buf_root_caller_fn(false, false), [
+        Option.Some(blood.link.DefRef.Unit { id: caller_id }),
+        Option.Some(blood.link.DefRef.Unit { id: callee_id }),
+    ])?
+    let static_u = ed_buf_unit("blood.demo.leaf_ns_static", 9863, ed_buf_caller_fn(true), [
+        Option.Some(blood.link.DefRef.Unit { id: static_id }),
+        Option.Some(blood.link.DefRef.Unit { id: callee_id }),
+        Option.Some(blood.link.DefRef.Unit { id: k_id }),
+    ])?
+    let b1 = ShardBucket.body(1u8)
+    let base_spec = ed_hash(9864)
+
+    // (a) Fresh caller only: bucket 1 mirrors `callee_u` and inherits its closed-world mask.
+    let (plan_a, inp_a, _, _) = ed_buf_build_plan(
+        target, compiler.RtMode.Program, blood.drive_core.EmitPurpose.Release,
+        [(caller_u.clone(), 1u8, ed_buf_abi_inout(caller_id)), (callee_u.clone(), 2u8, ed_buf_abi_inout(callee_id))],
+        0u64,
+    )?
+    let rlp_a = emit_direct_plan_release_leaves(plan_a, mut inp_a)?
+    assert rlp_a.buf_facts_global
+    let b1_ns_a = rlp_a.buf_ns_by_bucket.lookup(b1) ?? []
+    assert b1_ns_a == [(callee_id, 1u64)]
+    assert emit_buf_masks_canonical(b1_ns_a)
+    let dig_a = emit_fold_release_fn_digest(base_spec, rlp_a, b1)
+
+    let base_tbl = ed_buf_emit_table(target)?
+    let callees = base_tbl.callees
+    callees.push(FrozenCalleeEntry { id: caller_id, abi: ed_buf_abi_inout(caller_id), failure: Option.None })
+    callees.push(FrozenCalleeEntry { id: callee_id, abi: ed_buf_abi_inout(callee_id), failure: Option.None })
+    let ctx = emit_direct_worker_ctx_from_table(EmitFrozenTable { rt_mode: compiler.RtMode.Program, callees, ..base_tbl })?
+
+    let sh_fast = emit_direct_run_bucket(ctx, DirectBucketJob {
+        bucket: b1, spec_digest: dig_a, units: [caller_u.clone()], leaf_units: [callee_u.clone()],
+        buf_facts_global: true,
+        ext_clean: rlp_a.buf_clean_by_bucket.lookup(b1) ?? [],
+        ext_never_static: b1_ns_a,
+    })?
+    assert sh_fast.ir.contains("define available_externally fastcc ")
+    assert !sh_fast.ir.contains("buf_cow")
+
+    // Shard-local mode ignores `ext_never_static` and keeps the guard on the mirrored leaf.
+    let sh_local = emit_direct_run_bucket(ctx, DirectBucketJob {
+        bucket: b1, spec_digest: base_spec, units: [caller_u.clone()], leaf_units: [callee_u.clone()],
+        buf_facts_global: false, ext_clean: [], ext_never_static: [(callee_id, 1u64)],
+    })?
+    assert sh_local.ir.contains("define available_externally fastcc ")
+    assert sh_local.ir.contains("buf_cow")
+
+    // (b) Adding a static caller in bucket 3 drops the leaf mask, changes bucket 1's digest,
+    // and restores the copy-on-write guard on bucket 1's mirrored leaf.
+    let (plan_b, inp_b, _, _) = ed_buf_build_plan(
+        target, compiler.RtMode.Program, blood.drive_core.EmitPurpose.Release,
+        [
+            (caller_u.clone(), 1u8, ed_buf_abi_inout(caller_id)),
+            (callee_u.clone(), 2u8, ed_buf_abi_inout(callee_id)),
+            (static_u, 3u8, ed_buf_abi_nullary(static_id)),
+        ],
+        0u64,
+    )?
+    let rlp_b = emit_direct_plan_release_leaves(plan_b, mut inp_b)?
+    assert rlp_b.buf_facts_global
+    let b1_ns_b = rlp_b.buf_ns_by_bucket.lookup(b1) ?? []
+    assert b1_ns_b.is_empty()
+    let dig_b = emit_fold_release_fn_digest(base_spec, rlp_b, b1)
+    assert dig_a != dig_b
+
+    let sh_safe = emit_direct_run_bucket(ctx, DirectBucketJob {
+        bucket: b1, spec_digest: dig_b, units: [caller_u], leaf_units: [callee_u.clone()],
+        buf_facts_global: true,
+        ext_clean: rlp_b.buf_clean_by_bucket.lookup(b1) ?? [],
+        ext_never_static: b1_ns_b,
+    })?
+    assert sh_safe.ir.contains("define available_externally fastcc ")
+    assert sh_safe.ir.contains("buf_cow")
+
+    // (c) Duplicate leaf indices and member/leaf overlap stay sorted and deduplicated.
+    let ns_map = Map.new<blood.link.UnitId, u64>()
+    ns_map.insert(callee_id, 1u64)
+    let gbf = GlobalBufFacts { clean: Map.new(), never_static: ns_map, sensitive: [], guards: [] }
+    let pool: Vec<DirectFnUnit> = [callee_u.clone()]
+    let all_u: Vec<DirectFnUnit> = [callee_u]
+    let (_, dedup_ns) = emit_direct_bucket_buf_masks([0u64], all_u.view_of(), [0u32, 0u32], pool, [], gbf)
+    assert dedup_ns == [(callee_id, 1u64)]
+    assert emit_buf_masks_canonical(dedup_ns)
 }

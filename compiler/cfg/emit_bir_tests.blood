@@ -669,12 +669,6 @@ priv fn bench_loop_once(g: Cfg, layout: TempLayout, env: WriteEnv) -> compiler.B
     emit_bir(e, p)?
 }
 
-priv fn bench_digest(bytes: Vec<u8>) -> u64 {
-    let h: u64 = 14695981039346656037
-    for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(1099511628211u64) }
-    h
-}
-
 /// A many-block loop graph plans and emits to the same packed function: the digest is the
 /// function's wire bytes, so a plan change that reaches emission fails here.
 test "a 46-block loop graph plans and emits to the same packed function" {
@@ -683,7 +677,7 @@ test "a 46-block loop graph plans and emits to the same packed function" {
     let env = writer_fixture().env.clone()
     let first = bench_loop_once(g, layout, env)?
     assert first.blocks.len() == g.blocks.rows.len()
-    assert bench_digest(compiler.pack_function(first, Option.None)) == 8473608120701607743
+    assert std.hash.fnv1a(compiler.pack_function(first, .None)) == 1920746147942528228
     for k in 0..20 { assert (bench_loop_once(g, layout, env)?).blocks.len() == first.blocks.len() }
 }
 
@@ -4072,7 +4066,7 @@ priv fn eb_buf_get_run(n_flags: u64, dst_idx: u64) -> (Option<WriteGap>, u64) {
     (got, out.len())
 }
 
-priv fn eb_buf_drop_from_run(n_flags: u64, owned: bool, move ops: Vec<Vec<OpTempPlan>>) -> (Option<WriteGap>, u64) {
+priv fn eb_buf_drop_from_run(n_flags: u64, owned: bool, move ops: Vec<Vec<OpTempPlan>>, row: blood.intrinsics.IntrinsicId = .BufDropFrom) -> (Option<WriteGap>, u64) {
     let fx = writer_fixture()
     let buf_ty = dup_push_ty(mut fx.env, .Buf { elem: 0u32 })
     let unit_ty = dup_push_ty(mut fx.env, .Unit)
@@ -4089,7 +4083,7 @@ priv fn eb_buf_drop_from_run(n_flags: u64, owned: bool, move ops: Vec<Vec<OpTemp
     let out: Vec<compiler.BirInst> = []
     let no_targs: Vec<blood.TyId> = []
     let got: Option<WriteGap> = try {
-        write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan, oi, dst: 2u32, args, type_args: no_targs, regs, origin: Option<u32>.None }, blood.intrinsics.IntrinsicId.BufDropFrom, mut memo, mut out)?
+        write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan, oi, dst: 2u32, args, type_args: no_targs, regs, origin: Option<u32>.None }, row, mut memo, mut out)?
         Option<WriteGap>.None
     } catch {
         gap => Option.Some(gap)
@@ -4118,6 +4112,10 @@ test "write_intrinsic fails closed on out-of-bounds temp flags and ops in BufGet
     assert dnr is .Some(.Shape) && dnnr == 0
     let (dok, dnok) = eb_buf_drop_from_run(1, true, [[OpTempPlan { single_use_dead: [t0] }]])
     assert dok is Option.None && dnok == 4
+    let (ddp, ddnp) = eb_buf_drop_from_run(1, false, [], .BufDropFromDiscard)
+    assert ddp is .Some(.Shape) && ddnp == 0
+    let (ddok, ddnok) = eb_buf_drop_from_run(1, true, [[OpTempPlan { single_use_dead: [t0] }]], .BufDropFromDiscard)
+    assert ddok is Option.None && ddnok == 4
 }
 
 priv fn eb_view_str_lend_run(src_ty: u32, with_regs: bool) -> (Option<WriteGap>, Vec<compiler.BirInst>) {
@@ -4262,6 +4260,41 @@ test "write_intrinsic emits LaneOp for SimdUsdot and SimdCompress and rejects wr
         let out_bad: Vec<compiler.BirInst> = []
         assert try {
             write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 3u32, args: bad, type_args: no_targs, regs: comp_regs, origin: orig }, blood.intrinsics.IntrinsicId.SimdCompress, mut memo, mut out_bad)?
+            false
+        } catch { WriteGap.Shape => true, _ => ? }
+        assert out_bad.len() == 0
+    }
+
+    let u32_ty = fx.env.module.types.len().to_u32()
+    fx.env.module.types.push(.Scalar { scalar: .U32 })
+    let fb_regs: Vec<u32> = [u32_ty, u32_ty, u32_ty, mask_ty]
+    let fb_args1: Vec<Arg> = [a0]
+    let fb_args2: Vec<Arg> = [a0, a1]
+    let out_fb: Vec<compiler.BirInst> = []
+    write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 3u32, args: fb_args1, type_args: no_targs, regs: fb_regs, origin: orig }, .SimdFromBitmask, mut memo, mut out_fb)?
+    assert out_fb.len() == 1 && out_fb[0].origin == orig && out_fb[0].ownership is .None
+    assert out_fb[0].op is .LaneOp { dst: .Some(3u32), ty: dt_f, kind: .FromBitmask, args: fa, place: .None, bounds: .Proved } && dt_f == mask_ty && fa == [0u32]
+    let args0: Vec<Arg> = []
+    for bad in [args0, fb_args2] {
+        let out_bad: Vec<compiler.BirInst> = []
+        assert try {
+            write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 3u32, args: bad, type_args: no_targs, regs: fb_regs, origin: orig }, .SimdFromBitmask, mut memo, mut out_bad)?
+            false
+        } catch { WriteGap.Shape => true, _ => ? }
+        assert out_bad.len() == 0
+    }
+
+    let bc_regs: Vec<u32> = [u8_ty, u8_ty, u8_ty, vec_ty]
+    let out_bc: Vec<compiler.BirInst> = []
+    write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 3u32, args: fb_args1, type_args: no_targs, regs: bc_regs, origin: orig }, .SimdBitcast, mut memo, mut out_bc)?
+    assert out_bc.len() == 1 && out_bc[0].origin == orig && out_bc[0].ownership is .None
+    assert out_bc[0].op is .LaneOp { dst: .Some(3u32), ty: dt_b, kind: .Bitcast, args: ba, place: .None, bounds: .Proved } && dt_b == vec_ty && ba == [0u32]
+    let bc_args0: Vec<Arg> = []
+    let bc_args2: Vec<Arg> = [a0, a1]
+    for bad in [bc_args0, bc_args2] {
+        let out_bad: Vec<compiler.BirInst> = []
+        assert try {
+            write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 3u32, args: bad, type_args: no_targs, regs: bc_regs, origin: orig }, .SimdBitcast, mut memo, mut out_bad)?
             false
         } catch { WriteGap.Shape => true, _ => ? }
         assert out_bad.len() == 0
