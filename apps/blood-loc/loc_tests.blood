@@ -2853,7 +2853,7 @@ test "Ruby regexp literals keep quotes inside and leave division intact across c
     assert std.mem.size_of<Cursor>() == 64
     assert std.mem.size_of<ScanState>() == 64
     let rb = spec_of("a.rb")
-    let cases: [([u8], (u64, u64, u64)); 34] = [
+    let cases: [([u8], (u64, u64, u64)); 45] = [
         // Double and single quotes inside regexp literals across expression-start contexts.
         (b"x = /\"/\n# c\n", (2, 1, 1)),
         (b"x = /'/\n# c\n", (2, 1, 1)),
@@ -2879,17 +2879,30 @@ test "Ruby regexp literals keep quotes inside and leave division intact across c
         (b"x = /\"a\\/b/\n# c\n", (2, 1, 1)),
         (b"x = /\"a\\\\/\n# c\n", (2, 1, 1)),
         (b"x = /[\"\\/]/\n# c\n", (2, 1, 1)),
-        (b"x = /[\"/]/\n# c\n", (2, 1, 1)),
+        (b"x = /(?#[)/; s = \"a/b\"\n# c\n", (2, 1, 1)),
         (b"x = /#\"/\n# c\n", (2, 1, 1)),
         (b"x = // # trailing\n# c\n", (2, 1, 1)),
         (b"x = /\"foo/ # trailing\n# c\n", (2, 1, 1)),
         (b"x = /*\"/\n# c\n", (2, 1, 1)),
+        // `%r<delim>` keeps `/` inert until its matching closer or newline.
+        (b"s.gsub(%r{/+}, \"/\")\n# c\n", (2, 1, 1)),
+        (b"s.gsub(%r{/+}, '/')\n# c\n", (2, 1, 1)),
+        (b"s.gsub(%r{\\}/+}, \"/\")\n# c\n", (2, 1, 1)),
+        (b"s.gsub(%r{a{1}/+}, \"/\")\n# c\n", (2, 1, 1)),
+        (b"puts %r(/+), %r[/+], %r</+>, %r!/+!, %r/a/, \"a/b\"\n# c\n", (2, 1, 1)),
+        (b"x = [%r{/+}i / 2, \"a/b\"]\n# c\n", (2, 1, 1)),
+        // `yield`, floats, ranges, and trailing regexp flags stay division when spaced/numeric.
+        (b"def f\n  [yield / 2, \"a/b\"]\nend\n# c1\n# c2\n", (5, 3, 2)),
+        (b"yield /\"foo/\n# c\n", (2, 1, 1)),
+        (b"x = [1.5 /2, \"a/b\"]\n# c1\n# c2\n", (3, 1, 2)),
+        (b"x = [1..2 /2, \"a/b\"]\n# c\n", (2, 1, 1)),
+        (b"x = [/a/in / 2, \"a/b\"]\n# c\n", (2, 1, 1)),
         // Division, symbols, char/global literals, and `def /` stay non-regexp.
-        (b"x = a / b / c\na /= 2\ny = (a + b) / c # t\n# c\n", (4, 3, 1)),
+        (b"x = a / b / c\na /= 2; s = \"a/b\"\ny = (a + b) / c # t\n# c\n", (4, 3, 1)),
         (b"x = a / \"b\n# in str\n\"\n# c\n", (4, 3, 1)),
         (b"x = a/\"b\n# in str\n\"\ny = (a + b) /\"c\n# in\n\"\n# c\n", (7, 6, 1)),
         (b"s = \"a\nb\" / \"c\n# in str\n\"\n# c\n", (5, 4, 1)),
-        (b"x = arr.reduce(:/)\ny = ?/\nz = $/\ndef /(o)\n# c\nend\n", (6, 5, 1)),
+        (b"[:/, \"a/b\"]\n[?/, \"a/b\"]\n[$/, \"a/b\"]\ndef /(o=\"a/b\")\n# c\nend\n", (6, 5, 1)),
         // Slashes inside comments, strings, and =begin..=end do not open a regexp.
         (b"# /\"\ns = \"/\"\n=begin\n/\"\n=end\n# c\n", (6, 1, 5)),
     ]

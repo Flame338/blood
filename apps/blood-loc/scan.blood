@@ -178,6 +178,9 @@ priv const RB_DENY: u8 = 9
 priv const RB_DOT: u8 = 10
 priv const RB_SIGIL: u8 = 11
 priv const RB_COLON: u8 = 12
+priv const RB_PCT: u8 = 13
+priv const RB_PCT_R: u8 = 14
+priv const RB_PCT_BODY: u8 = 15
 
 /// Classifies a buffered 1..=6 byte lowercase Ruby word as regexp-allowing, value/def-denying,
 /// or an ordinary identifier (which may precede a paren-less regexp argument after whitespace).
@@ -191,7 +194,7 @@ priv fn ruby_finish_word(st: ScanState) -> u8 {
         4 => std.bytes.eq(w, b"when") || std.bytes.eq(w, b"then") || std.bytes.eq(w, b"else")
             || std.bytes.eq(w, b"case") || std.bytes.eq(w, b"next"),
         5 => std.bytes.eq(w, b"elsif") || std.bytes.eq(w, b"while") || std.bytes.eq(w, b"until")
-            || std.bytes.eq(w, b"begin") || std.bytes.eq(w, b"break") || std.bytes.eq(w, b"yield"),
+            || std.bytes.eq(w, b"begin") || std.bytes.eq(w, b"break"),
         6 => std.bytes.eq(w, b"unless") || std.bytes.eq(w, b"return")
             || std.bytes.eq(w, b"rescue") || std.bytes.eq(w, b"ensure"),
         _ => false,
@@ -212,6 +215,28 @@ priv fn ruby_finish_word(st: ScanState) -> u8 {
 @inline
 priv fn ruby_tok_step(mut st: ScanState, b: u8) {
     let s = st.ident_len
+    if s == RB_PCT_BODY {
+        let close = st.ident_buf[1]
+        if b == close {
+            if st.ident_buf[2] == 0 { st.ident_len = RB_SIGIL } else { st.ident_buf[2] -= 1 }
+        } else if st.ident_buf[0] != close && b == st.ident_buf[0] && st.ident_buf[2] < 255 {
+            st.ident_buf[2] += 1
+        }
+        return
+    }
+    if s == RB_PCT {
+        if b == 'r' { st.ident_len = RB_PCT_R; return }
+        st.ident_len = RB_ALLOW; s = RB_ALLOW
+    } else if s == RB_PCT_R {
+        if b > ' ' && b < 127 && !is_ident(b) {
+            st.ident_buf[0] = b
+            st.ident_buf[1] = match b { '{' => '}', '(' => ')', '[' => ']', '<' => '>', _ => b }
+            st.ident_buf[2] = 0
+            st.ident_len = RB_PCT_BODY
+            return
+        }
+        st.ident_buf[0] = 'r'; st.ident_len = 1; s = 1
+    }
     if is_ws(b) {
         if s >= 1 && s <= 6 {
             let fin = ruby_finish_word(st)
@@ -233,8 +258,10 @@ priv fn ruby_tok_step(mut st: ScanState, b: u8) {
             } else {
                 st.ident_len = RB_IDENT
             }
-        } else if s == RB_IDENT || s == RB_DOT {
+        } else if s == RB_IDENT {
             st.ident_len = RB_IDENT
+        } else if s == RB_DOT {
+            st.ident_len = if b >= '0' && b <= '9' { RB_SIGIL } else { RB_IDENT }
         } else if s == RB_SIGIL || s == RB_COLON {
             st.ident_len = RB_SIGIL
         } else if b >= 'a' && b <= 'z' {
@@ -254,6 +281,8 @@ priv fn ruby_tok_step(mut st: ScanState, b: u8) {
         else if b == ':' { if in_word { RB_ALLOW } else { RB_COLON } }
         else if b == '?' { if in_word { RB_IDENT } else { RB_COLON } }
         else if b == '!' { if in_word { RB_IDENT } else { RB_ALLOW } }
+        else if b == '%' && (s == RB_ALLOW || s == RB_IDENT_WS
+            || (s >= 1 && s <= 6 && ruby_finish_word(st) == RB_ALLOW)) { RB_PCT }
         else { RB_ALLOW }
 }
 
@@ -2223,7 +2252,13 @@ priv fn Cursor.open_double(mut k: Cursor, d: [u8], lx: Lexer, hit: u64, mut st: 
 @inline @overflow(wrap) fn Cursor.in_regex(mut k: Cursor, d: [u8], lx: Lexer, in_class: bool) -> Step {
     if k.line is LineKind.Start { k.line = LineKind.Blank }
     let end: u64 = lx.end
-    let hit: u64 = if in_class { find_nn2(d, k.i, end, 93u8, 92u8) } else { find_nn3(d, k.i, end, 47u8, 91u8, 92u8) }
+    let hit: u64 = if has_flag(lx.spec, F_RUBY_DOC) {
+        find_nn2(d, k.i, end, '/', '\\')
+    } else if in_class {
+        find_nn2(d, k.i, end, 93u8, 92u8)
+    } else {
+        find_nn3(d, k.i, end, 47u8, 91u8, 92u8)
+    }
     if !(k.line is LineKind.Code) && has_non_ws(d, k.i, hit) { k.line = LineKind.Code }
     if hit >= end { k.i = end; return Step.Stop }
     let hb: u8 = d[hit]
@@ -2682,6 +2717,9 @@ priv fn Cursor.in_code_hit(mut k: Cursor, d: [u8], lx: Lexer, i: u64, hit: u64, 
             NIX_TOK_NONE
         }
         k.seg_lo = hit
+    } else if is_ruby && b != '\n' {
+        ruby_tok_advance(d, k.seg_lo, hit, mut st)
+        k.seg_lo = hit
     }
     let is_yaml: bool = has_flag(lx.spec, F_QUOTE_YAML)
     if b == '\n' {
@@ -2695,13 +2733,11 @@ priv fn Cursor.in_code_hit(mut k: Cursor, d: [u8], lx: Lexer, i: u64, hit: u64, 
         let nb: u8 = d[hit + 1u64]
         if nb == 0u8 { return Step.Binary }
         if nb == 10u8 { k.newline(hit + 1u64); return Step.Go }
-        if is_ruby { st.ident_len = RB_DENY }
+        if is_ruby && st.ident_len != RB_PCT_BODY { st.ident_len = RB_DENY }
         k.i = hit + 2u64; k.seg_lo = k.i
         return Step.Go
     }
     if b == '/' && is_ruby {
-        ruby_tok_advance(d, k.seg_lo, hit, mut st)
-        k.seg_lo = hit
         let s = if st.ident_len >= 1 && st.ident_len <= 6 {
             ruby_finish_word(st)
         } else {
@@ -2717,10 +2753,10 @@ priv fn Cursor.in_code_hit(mut k: Cursor, d: [u8], lx: Lexer, i: u64, hit: u64, 
         }
         k.line = .Code
         if open_re {
-            st.ident_len = RB_DENY
+            st.ident_len = RB_SIGIL
             k.phase = .Regex { in_class: false }
         } else {
-            st.ident_len = RB_ALLOW
+            ruby_tok_step(mut st, '/')
         }
         k.i = hit + 1
         k.seg_lo = k.i
