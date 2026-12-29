@@ -306,3 +306,38 @@ test "leading inline flags control whole-pattern byte_mode and word_unicode" {
     )?
     assert m_ere_b.prog.byte_mode
 }
+
+priv fn parse_unicode_slice(raw: str, lo: u64, hi: u64) -> Parsed fails { Refused } {
+    let sub: str = raw[lo..hi]
+    parse_unicode(sub)?
+}
+
+priv fn analyze_alts_slice(raw: str, lo: u64, hi: u64) -> Vec<str> fails { Refused } {
+    let sub: str = raw[lo..hi]
+    analyze_runtime(sub)?.literal_alts
+}
+
+test "parse_unicode and analyze_runtime accept borrowed str slices" {
+    let parsed: Parsed = {
+        let owned: str = std.text.concat("xx", "(?-u)caf(?u)yy")
+        let sub: str = owned[2..14]
+        parse_unicode(sub)?
+    }
+    assert parsed.byte_mode
+    assert !parsed.word_unicode
+
+    let via_param: Parsed = {
+        let owned: str = std.text.concat("xx", "caf(?-u)yy")
+        parse_unicode_slice(owned, 2, 10)?
+    }
+    assert !via_param.byte_mode
+    assert via_param.word_unicode
+
+    let alts: Vec<str> = {
+        let owned: str = std.text.concat("((", "foo|bar))")
+        analyze_alts_slice(owned, 2, 9)?
+    }
+    assert alts.len() == 2
+    assert alts[0] == "foo"
+    assert alts[1] == "bar"
+}

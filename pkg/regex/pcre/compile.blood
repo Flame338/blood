@@ -664,7 +664,7 @@ priv fn pcre_compile_ast(mut p: Parser, u: Unicode, move ast: PcreAst, root: u64
     let raw_bytes: bool = pcre_parser_raw_bytes(p) || ast.raw_graphemes.len() > 0
     // `compile_pcre_with` starts with `unicode: true` and `extended: false`
     // (`PcreOptions` exposes neither field).
-    let lead_unicode: bool = pat_leading_unicode(mut p, Flags { icase: false, unicode: true })?
+    let lead_unicode: bool = pat_leading_unicode(mut p, Flags { icase: false, unicode: true })
     PcreMatcher {
         ops: move cc.ops,
         lit_pool: move cc.lit_pool,

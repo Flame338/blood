@@ -141,7 +141,7 @@ priv fn pat_check_bytes(text: str, budget: BudgetMode) fails { Refused } {
 /// Re-scan the leading prefix of an already-parsed pattern from `init` to determine the
 /// whole-pattern Unicode flag, ignoring non-leading switches and scoped `(?flags:...)` groups.
 /// Resets `p.at` and `p.flags` without altering parsed sets, parts, or metadata.
-priv fn pat_leading_unicode(mut p: Parser, init: Flags) -> bool fails { Refused } {
+priv fn pat_leading_unicode(mut p: Parser, init: Flags) -> bool {
     p.at = 0
     p.flags = init
     loop {
@@ -174,7 +174,8 @@ priv fn pat_leading_unicode(mut p: Parser, init: Flags) -> bool fails { Refused 
             continue
         }
         if !(pat_is_flag(kind) || (!p.pcre_mode && kind == 'R')) { break }
-        let next: Flags = pat_flags(mut p, p.flags)?
+        // `pat_tree` already accepted every leading flag group, so this scan stays infallible.
+        let next: Flags = pat_flags(mut p, p.flags) catch { Refused { .. } => break }
         if pat_peek(mut p) != ')' { break }
         p.at += 1
         p.flags = next
@@ -214,7 +215,7 @@ priv fn parse_with_dialect(text: str, u: Unicode, builtin: bool, budget: BudgetM
     // Whole-pattern byte stepping and `word: true` boundaries follow the leading top-level flag
     // (starting from `flags`), so non-leading toggles and scoped `(?flags:...)` stay local.
     let lead_unicode: bool = if dialect is Dialect.Default {
-        pat_leading_unicode(mut p, flags)?
+        pat_leading_unicode(mut p, flags)
     } else {
         flags.unicode
     }
