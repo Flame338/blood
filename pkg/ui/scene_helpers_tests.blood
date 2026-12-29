@@ -154,7 +154,9 @@ priv struct TimerState {
     priv fired: u64 = 0u64
 }
 
-priv fn draw_timer(_state: TimerState, mut _view: ui.View<TimerMsg>) {}
+priv fn draw_timer(_state: TimerState, mut view: ui.View<TimerMsg>) {
+    view.button_box("btn", "Ping", .Fixed(80.0), .Fixed(30.0), ui.StyleId.none(), .Ping)
+}
 
 priv fn handle_timer(
     mut state: TimerState,
@@ -209,6 +211,14 @@ test "Input.Tick and EV_TICK ignore backward timestamps and keep equal or forwar
     assert state.fired == 1u64
     assert scene.later.len() == 2u64
     assert scene.pending is ui.engine.FrameKind.Idle
+
+    // Direct input_begin on a backward tick returns .Skip and restores hover_only_paint.
+    scene.input_with(mut state, ui.Input.Move { x: 10.0, y: 10.0 }, draw_timer, handle_timer)
+    assert scene.hover_only_paint
+    let skipped = ui.input_begin(mut scene, ui.Input.Tick { now_ns: base_ns - 1u64 }, 0u64)
+    assert skipped is ui.InputPlan.Skip
+    assert scene.hover_only_paint
+    assert scene.now_ns == base_ns
 
     // Equal nonzero timestamp still dispatches and fires due timers.
     scene.input_with(mut state, ui.Input.Tick { now_ns: base_ns }, draw_timer, handle_timer)

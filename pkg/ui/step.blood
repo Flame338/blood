@@ -114,6 +114,8 @@ pub enum Input {
     Voice { id: ui.Id }
     Resize { width: f32, height: f32 }
     /// Monotonic clock tick; timestamps earlier than `Scene.now_ns` are ignored.
+    /// Must share one monotonic clock domain with host events; once `Scene.now_ns != 0`,
+    /// `Scene.rebase_clock` does not rewind a far-future tick.
     Tick { now_ns: u64 }
 }
 
