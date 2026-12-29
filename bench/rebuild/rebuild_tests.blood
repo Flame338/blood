@@ -1,0 +1,157 @@
+/// Deterministic unit tests for `bench/rebuild`.
+namespace bench.rebuild;
+
+fn sample_profile(artifact_hit: bool, compiled: u64, hits: u64, misses: u64) -> ProfileSample {
+    ProfileSample {
+        profile_wall_ns: 10_000_000u64,
+        peak_rss_bytes: 64u64 * 1_048_576u64,
+        check_ns: 1_000_000u64,
+        close_ns: 2_000_000u64,
+        emit_ns: 3_000_000u64,
+        lib_llvm_ns: 500_000u64,
+        link_ns: 1_500_000u64,
+        receipt_write_ns: 200_000u64,
+        receipt_write_bytes: 4096u64,
+        emit_hits: hits,
+        emit_misses: misses,
+        compiled,
+        scan_hits: 10u64,
+        scan_misses: 0u64,
+        retries: 0u64,
+        staged_splices: 1u64,
+        artifact_hit,
+    }
+}
+
+test "parse_args handles defaults, env fallbacks, flags, and rejects invalid values" {
+    let def = parse_args([], .Some("/bin/b"), .Some("0"))?
+    assert def.blood == "/bin/b"
+    assert def.std_store == StdStoreMode.Disabled
+    assert def.runs == DEFAULT_RUNS
+    assert def.settle_ms == DEFAULT_SETTLE_MS
+    assert def.format == OutFormat.Json
+
+    let custom = parse_args(
+        ["--blood", "/opt/blood", "--repo", "/r", "--std-store", "/ss", "--runs", "3", "--jobs", "8", "--settle-ms", "0", "--table", "--keep-work", "--out", "/o.json"],
+        .None,
+        .None,
+    )?
+    assert custom.blood == "/opt/blood"
+    assert custom.repo == "/r"
+    assert custom.std_store == StdStoreMode.Path { dir: "/ss" }
+    assert custom.runs == 3u64 && custom.jobs == 8u64 && custom.settle_ms == 0u64
+    assert custom.format == OutFormat.Table && custom.keep_work && custom.out_path == "/o.json"
+
+    let bad_runs = try { let _ = parse_args(["--runs", "0"], .None, .None)?; false } catch { BenchError { code, .. } => code == 2u8 }
+    let bad_fmt = try { let _ = parse_args(["--format", "csv"], .None, .None)?; false } catch { BenchError { code, .. } => code == 2u8 }
+    let bad_flag = try { let _ = parse_args(["--bogus"], .None, .None)?; false } catch { BenchError { code, .. } => code == 2u8 }
+    let missing_val = try { let _ = parse_args(["--jobs"], .None, .None)?; false } catch { BenchError { code, .. } => code == 2u8 }
+    let help_ok = try { let _ = parse_args(["--help"], .None, .None)?; false } catch { BenchError { code, message } => code == 0u8 && std.text.contains(message, "--std-store") }
+    let eq_ok = parse_args(["--runs=4", "--format=table"], .None, .None)?
+    assert bad_runs && bad_fmt && bad_flag && missing_val && help_ok && eq_ok.runs == 4u64 && eq_ok.format == OutFormat.Table
+}
+
+test "replace_unique, median_u64, and fmt_ms handle edge cases" {
+    assert replace_unique("a X b", "X", "Y") == .Some("a Y b")
+    assert replace_unique("a X b X", "X", "Y") is .None
+    assert replace_unique("a b", "X", "Y") is .None
+    assert replace_unique("a b", "", "Y") is .None
+
+    assert median_u64([]) == 0u64
+    assert median_u64([30u64, 10u64, 20u64]) == 20u64
+    assert median_u64([40u64, 10u64, 20u64, 30u64]) == 25u64
+    let big = 18_000_000_000_000_000_000u64
+    assert median_u64([big, big + 2u64]) == big + 1u64
+
+    assert fmt_ms(0u64) == "0.0"
+    assert fmt_ms(1_250_000u64) == "1.3"
+    assert fmt_ms(1_249_999u64) == "1.2"
+}
+
+test "build_child_env scrubs BLOOD_ and B2_ while isolating directories and preserving PATH" {
+    let inherited: Vec<(str, str)> = [
+        ("PATH", "/usr/bin:/bin"),
+        ("BLOOD_JOBS", "99"),
+        ("BLOOD_VERIFY", "1"),
+        ("BLOOD_STD_STORE", "/stale"),
+        ("B2_FOO", "bar"),
+        ("HOME", "/orig-home"),
+        ("TMPDIR", "/orig-tmp"),
+        ("LC_ALL", "en_US.UTF-8"),
+    ]
+    let dirs = EnvDirs { home: "/h", xdg: "/x", tmp: "/t", cache: "/c", obj: "/o" }
+    let env = build_child_env(inherited.view_of(), dirs, .Path { dir: "/ss" }, 4u64)
+    let has_path = false
+    let has_ss = false
+    let has_jobs = false
+    let has_home = false
+    let has_leaked = false
+    for e in env.view_of() {
+        if e == "PATH=/usr/bin:/bin" { has_path = true }
+        if e == "BLOOD_STD_STORE=/ss" { has_ss = true }
+        if e == "BLOOD_JOBS=4" { has_jobs = true }
+        if e == "HOME=/h" { has_home = true }
+        if e.starts_with("BLOOD_VERIFY=") || e.starts_with("B2_") || e == "BLOOD_STD_STORE=/stale" || e == "HOME=/orig-home" {
+            has_leaked = true
+        }
+    }
+    assert has_path && has_ss && has_jobs && has_home && !has_leaked
+}
+
+test "parse_profile_stderr extracts the last profile line and check_parity enforces contracts" {
+    let stderr = "note: ignored\n{\"profile\":1,\"wall_ns\":1}\n{\"profile\":1,\"wall_ns\":50000000,\"peak_rss_bytes\":1048576,\"stages\":[{\"stage\":\"check\",\"total_ns\":100},{\"stage\":\"close\",\"total_ns\":200},{\"stage\":\"emit\",\"total_ns\":300,\"hits\":165,\"misses\":1},{\"stage\":\"lib_llvm\",\"total_ns\":400},{\"stage\":\"link\",\"total_ns\":500},{\"stage\":\"receipt_write\",\"total_ns\":600,\"bytes\":131965}],\"query\":{\"retries\":3,\"staged_splices\":2},\"emit\":{\"compiled\":1,\"scan_hits\":9903,\"scan_misses\":1,\"artifact_hit\":false}}\n"
+    let .Some(p) = parse_profile_stderr(stderr) else { assert false; return }
+    assert p.profile_wall_ns == 50_000_000u64
+    assert p.peak_rss_bytes == 1_048_576u64
+    assert p.check_ns == 100u64 && p.close_ns == 200u64 && p.emit_ns == 300u64
+    assert p.lib_llvm_ns == 400u64 && p.link_ns == 500u64
+    assert p.receipt_write_ns == 600u64 && p.receipt_write_bytes == 131_965u64
+    assert p.emit_hits == 165u64 && p.emit_misses == 1u64 && p.compiled == 1u64
+    assert p.retries == 3u64 && p.staged_splices == 2u64 && !p.artifact_hit
+    assert parse_profile_stderr("no profile here\n") is .None
+    assert parse_profile_stderr("{\"profile\":2,\"wall_ns\":1}\n") is .None
+
+    assert check_parity(.Cold, sample_profile(false, 10u64, 0u64, 10u64), "aa", "") == ""
+    assert check_parity(.Cold, sample_profile(false, 0u64, 0u64, 0u64), "aa", "").len() > 0u64
+    assert check_parity(.NoopSeal, sample_profile(true, 0u64, 0u64, 0u64), "aa", "aa") == ""
+    assert check_parity(.NoopSeal, sample_profile(false, 0u64, 10u64, 0u64), "aa", "aa").len() > 0u64
+    assert check_parity(.AllHit, sample_profile(false, 0u64, 10u64, 0u64), "aa", "aa") == ""
+    assert check_parity(.AllHit, sample_profile(false, 0u64, 10u64, 0u64), "bb", "aa").len() > 0u64
+    assert check_parity(.EditMiss, sample_profile(false, 1u64, 9u64, 1u64), "bb", "aa") == ""
+    assert check_parity(.EditMiss, sample_profile(false, 1u64, 9u64, 1u64), "aa", "aa").len() > 0u64
+}
+
+test "stage_workspace copies required packages and excludes h3, pg, and .blood" {
+    provide { std.sys.MemFs } {
+        let pkgs: [str; 8] = ["bsqlite", "diff", "html", "http", "schedule", "sql", "tls", "verify"]
+        for p in pkgs {
+            std.sys.Fs.make_dir_all("/repo/pkg/${p}")?
+            std.sys.Fs.write_atomic("/repo/pkg/${p}/lib.blood", "ok")?
+        }
+        std.sys.Fs.make_dir_all("/repo/pkg/http/h3")?
+        std.sys.Fs.write_atomic("/repo/pkg/http/h3/skip.blood", "no")?
+        std.sys.Fs.make_dir_all("/repo/pkg/sql/pg")?
+        std.sys.Fs.write_atomic("/repo/pkg/sql/pg/skip.blood", "no")?
+        std.sys.Fs.make_dir_all("/repo/pkg/http/.blood")?
+        std.sys.Fs.write_atomic("/repo/pkg/http/.blood/skip", "no")?
+        std.sys.Fs.make_dir_all("/repo/bench/everyday/todobackend")?
+        std.sys.Fs.write_atomic("/repo/bench/everyday/todobackend/main.blood", "main")?
+        std.sys.Fs.make_dir_all("/repo/std")?
+        std.sys.Fs.write_atomic("/repo/std/lib.blood", "std")?
+
+        stage_workspace("/repo", "/ws1", false)?
+        assert std.sys.Fs.exists("/ws1/pkg/http/lib.blood")?
+        assert std.sys.Fs.exists("/ws1/bench/everyday/todobackend/main.blood")?
+        assert !std.sys.Fs.exists("/ws1/pkg/http/h3")?
+        assert !std.sys.Fs.exists("/ws1/pkg/sql/pg")?
+        assert !std.sys.Fs.exists("/ws1/pkg/http/.blood")?
+        assert !std.sys.Fs.exists("/ws1/std")?
+        let m1 = std.sys.Fs.read_text("/ws1/workspace.blood")?
+        assert !std.text.contains(m1, "\"std\"")
+
+        stage_workspace("/repo", "/ws2", true)?
+        assert std.sys.Fs.exists("/ws2/std/lib.blood")?
+        let m2 = std.sys.Fs.read_text("/ws2/workspace.blood")?
+        assert std.text.contains(m2, "\"std\"")
+    }
+}

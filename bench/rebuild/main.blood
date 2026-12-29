@@ -1,0 +1,1017 @@
+/// Standalone `--dev` rebuild benchmark (`bench.rebuild.main`).
+///
+/// Stages an isolated copy of `bench/everyday/todobackend` (`http` + `sql.sqlite`) and its
+/// transitive packages (excluding `pkg/http/h3` and `pkg/sql/pg`, matching CI) without modifying
+/// the source checkout. Runs the target `blood` binary in a scrubbed environment (dropping
+/// `BLOOD_*` and `B2_*`, keeping only an explicit or inherited `BLOOD_STD_STORE` plus isolated
+/// cache, object-cache, home, and temp directories outside the staged workspace) and reports
+/// `cold`, `noop`, `noop_newout`, `edit_main`, `revert_main`, `edit_dep`, and `revert_dep`.
+///
+/// Every invocation passes `--self-profile-json` with stdout and stderr redirected to files in
+/// the scratch directory so stage timings, peak RSS, and cache-contract parity (`artifact_hit`,
+/// `compiled`, and output SHA-256) are checked on every run.
+///
+/// Usage:
+///   blood build --dev bench.rebuild.main -o /tmp/rebuild-bench
+///   /tmp/rebuild-bench [--blood PATH] [--repo DIR] [--std-store DIR|0]
+///                      [--runs N] [--jobs N] [--settle-ms N]
+///                      [--work-dir DIR] [--keep-work]
+///                      [--format json|table] [--table] [--out PATH]
+namespace bench.rebuild;
+
+priv const DEFAULT_RUNS: u64 = 5u64
+priv const MAX_RUNS: u64 = 50u64
+priv const DEFAULT_SETTLE_MS: u64 = 2000u64
+priv const MAX_SETTLE_MS: u64 = 30_000u64
+priv const MAX_JOBS: u64 = 256u64
+
+priv const TARGET_ENTRY: str = "bench.everyday.todobackend.main"
+priv const MAIN_REL: str = "bench/everyday/todobackend/main.blood"
+priv const MAIN_ANCHOR: str = "\"starting on http://127.0.0.1:3000\""
+priv const DEP_REL: str = "pkg/bsqlite/schema/ddl.blood"
+priv const DEP_ANCHOR: str = "d.expect(\"TABLE\")?"
+
+const STAGED_PKGS: [str; 8] = [
+    "bsqlite", "diff", "html", "http", "schedule", "sql", "tls", "verify",
+]
+
+@derive(Copy, Eq, std.Show, cli.Value)
+priv enum OutFormat {
+    Json,
+    Table,
+}
+
+/// Standalone --dev rebuild benchmark over bench/everyday/todobackend (http + sql.sqlite).
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(last_wins: true, value_name: "PATH", help: "blood compiler binary (default: BLOOD or blood on PATH)")
+    blood: Option<str>,
+    @cli.Command(last_wins: true, default: ".", value_name: "DIR", help: "repository root to stage from")
+    repo: str,
+    @cli.Command(last_wins: true, value_name: "DIR|0", help: "prebuilt std-store path, or 0 to stage std/ (default: BLOOD_STD_STORE)")
+    std_store: Option<str>,
+    @cli.Command(last_wins: true, default: "5", value_name: "N", help: "timed runs per repeated scenario (1..=50)")
+    runs: u64,
+    @cli.Command(last_wins: true, default: "0", value_name: "N", help: "BLOOD_JOBS override (0 = compiler default, max 256)")
+    jobs: u64,
+    @cli.Command(last_wins: true, default: "2000", value_name: "MS", help: "pause after cold build and warmup to settle stat marks (0..=30000)")
+    settle_ms: u64,
+    @cli.Command(last_wins: true, value_name: "DIR", help: "parent directory for the 0700 scratch directory (default: system temp)")
+    work_dir: Option<str>,
+    @cli.Command(help: "keep the scratch directory on exit")
+    keep_work: bool,
+    @cli.Command(last_wins: true, default: "json", value_name: "FMT", help: "stdout format: json or table")
+    format: OutFormat,
+    @cli.Command(conflicts: "format", help: "shorthand for --format table")
+    table: bool,
+    @cli.Command(last_wins: true, value_name: "PATH", help: "also write the schema-1 JSON report to PATH")
+    out: Option<str>,
+}
+
+@derive(Eq, std.Show)
+priv enum StdStoreMode {
+    /// Leave `BLOOD_STD_STORE` unset so the compiler uses its default installed store.
+    Default,
+    /// Pass `BLOOD_STD_STORE=0` and stage `std/` into the temporary workspace.
+    Disabled,
+    /// Pass `BLOOD_STD_STORE=<path>` and omit `std/` from the temporary workspace.
+    Path { dir: str },
+}
+
+@derive(Eq, std.Show)
+priv struct Options {
+    blood: str,
+    repo: str,
+    std_store: StdStoreMode,
+    runs: u64,
+    jobs: u64,
+    settle_ms: u64,
+    work_dir: str,
+    keep_work: bool,
+    format: OutFormat,
+    out_path: str,
+}
+
+@derive(Eq, std.Show)
+priv struct BenchError {
+    code: u8,
+    message: str,
+}
+
+fn usage_err(msg: str) -> BenchError {
+    BenchError { code: 2u8, message: msg.clone() }
+}
+
+fn run_err(msg: str) -> BenchError {
+    BenchError { code: 1u8, message: msg.clone() }
+}
+
+/// Expected cache-contract and output-digest parity for one scenario.
+@derive(Copy, Eq, std.Show)
+priv enum Expect {
+    Cold,
+    NoopSeal,
+    AllHit,
+    EditMiss,
+}
+
+/// Parsed subset of one `--self-profile-json` line emitted by `blood`.
+@derive(Eq, std.Show, std.Json)
+priv struct ProfileSample {
+    profile_wall_ns: u64,
+    peak_rss_bytes: u64,
+    check_ns: u64,
+    close_ns: u64,
+    emit_ns: u64,
+    lib_llvm_ns: u64,
+    link_ns: u64,
+    receipt_write_ns: u64,
+    receipt_write_bytes: u64,
+    emit_hits: u64,
+    emit_misses: u64,
+    compiled: u64,
+    scan_hits: u64,
+    scan_misses: u64,
+    retries: u64,
+    staged_splices: u64,
+    artifact_hit: bool,
+}
+
+/// One measured compiler invocation.
+@derive(Eq, std.Show, std.Json)
+priv struct RunSample {
+    wall_ns: u64,
+    sha256: str,
+    ok: bool,
+    reason: str,
+    profile: ProfileSample,
+}
+
+/// Aggregated statistics for one scenario (`schema: 1`).
+@derive(Eq, std.Show, std.Json)
+priv struct ScenarioRow {
+    scenario: str,
+    runs: u64,
+    ok: bool,
+    median_wall_ns: u64,
+    min_wall_ns: u64,
+    max_wall_ns: u64,
+    median_profile_wall_ns: u64,
+    median_peak_rss_bytes: u64,
+    median_check_ns: u64,
+    median_close_ns: u64,
+    median_emit_ns: u64,
+    median_lib_llvm_ns: u64,
+    median_link_ns: u64,
+    median_receipt_write_ns: u64,
+    median_receipt_write_bytes: u64,
+    median_compiled: u64,
+    median_retries: u64,
+    median_staged_splices: u64,
+    samples: Vec<RunSample>,
+}
+
+/// Top-level JSON report emitted by `bench.rebuild.main`.
+@derive(Eq, std.Show, std.Json)
+priv struct BenchReport {
+    schema: u64,
+    suite: str,
+    entry: str,
+    compiler_version: str,
+    jobs: u64,
+    runs: u64,
+    settle_ms: u64,
+    stage_std: bool,
+    cold_sha256: str,
+    all_ok: bool,
+    failures: Vec<str>,
+    rows: Vec<ScenarioRow>,
+}
+
+/// Isolated directory paths passed into the scrubbed child environment.
+@derive(Eq, std.Show)
+priv struct EnvDirs {
+    home: str,
+    xdg: str,
+    tmp: str,
+    cache: str,
+    obj: str,
+}
+
+struct RunDirs {
+    root: str,
+    ws: str,
+    db: str,
+    env: EnvDirs,
+    logs: str,
+    out: str,
+}
+
+priv fn parse_std_store(raw: Option<str>) -> StdStoreMode {
+    match raw {
+        .None => .Default,
+        .Some(v) => if v.len() == 0u64 {
+            .Default
+        } else if v == "0" {
+            .Disabled
+        } else {
+            .Path { dir: v.clone() }
+        },
+    }
+}
+
+fn require_nonempty(flag: str, val: str) -> str fails { BenchError } {
+    if val.len() == 0u64 { fail usage_err("${flag}: value must not be empty") }
+    val.clone()
+}
+
+fn check_range(flag: str, n: u64, lo: u64, hi: u64) -> u64 fails { BenchError } {
+    if n < lo || n > hi { fail usage_err("${flag}: expected integer in ${lo}..=${hi}, got ${n}") }
+    n
+}
+
+fn command_spec() -> cli.Spec {
+    cli.describe<Cli>("rebuild-bench")
+}
+
+/// Parses CLI arguments via `std/cli` given optional defaults from `BLOOD` and `BLOOD_STD_STORE`.
+priv fn parse_args(args: [str], env_blood: Option<str>, env_std_store: Option<str>) -> Options fails { BenchError } {
+    let c: Cli = try {
+        cli.parse_spec<Cli>(command_spec(), args)?
+    } catch {
+        cli.Usage { kind, message, .. } => match kind {
+            .Help { .. } | .Version | .Completion { .. } => fail BenchError { code: 0u8, message },
+            .Error { .. } => fail usage_err(std.text.trim_end(message)),
+        },
+    }
+    let blood = match c.blood {
+        .Some(v) => require_nonempty("--blood", v)?,
+        .None => match env_blood {
+            .Some(v) => if v.len() > 0u64 { v.clone() } else { "blood" },
+            .None => "blood",
+        },
+    }
+    let std_store = match c.std_store {
+        .Some(v) => parse_std_store(.Some(require_nonempty("--std-store", v)?)),
+        .None => parse_std_store(env_std_store),
+    }
+    let work_dir = match c.work_dir {
+        .Some(v) => require_nonempty("--work-dir", v)?,
+        .None => "",
+    }
+    let out_path = match c.out {
+        .Some(v) => require_nonempty("--out", v)?,
+        .None => "",
+    }
+    Options {
+        blood,
+        repo: require_nonempty("--repo", c.repo)?,
+        std_store,
+        runs: check_range("--runs", c.runs, 1u64, MAX_RUNS)?,
+        jobs: check_range("--jobs", c.jobs, 0u64, MAX_JOBS)?,
+        settle_ms: check_range("--settle-ms", c.settle_ms, 0u64, MAX_SETTLE_MS)?,
+        work_dir,
+        keep_work: c.keep_work,
+        format: if c.table { .Table } else { c.format },
+        out_path,
+    }
+}
+
+/// Replaces `needle` with `replacement` only when `needle` occurs exactly once in `src`.
+priv fn replace_unique(src: str, needle: str, replacement: str) -> Option<str> {
+    if needle.len() == 0u64 { return .None }
+    let first: u64 = try {
+        std.text.find(src, needle)?
+    } catch {
+        NotFound => return .None,
+    }
+    let has_second: bool = try {
+        let _ = std.text.find_from(src, needle, first + needle.len())?
+        true
+    } catch {
+        NotFound => false,
+    }
+    if has_second { return .None }
+    .Some(std.text.replace(src, needle, replacement))
+}
+
+/// Overflow-safe median of a non-empty slice of `u64` (`0` when empty).
+priv fn median_u64(vals: [u64]) -> u64 {
+    if vals.len() == 0u64 { return 0u64 }
+    let s: Vec<u64> = Vec.with_capacity(vals.len())
+    for v in vals { s.push(v) }
+    s.sort()
+    let mid = s.len() / 2u64
+    if s.len() % 2u64 == 1u64 {
+        s[mid]
+    } else {
+        let lo = s[mid - 1u64]
+        let hi = s[mid]
+        lo + (hi - lo) / 2u64
+    }
+}
+
+/// Whether `key` is scrubbed from the inherited environment before invoking `blood`.
+priv fn is_scrubbed_env_key(key: str) -> bool {
+    key.starts_with("BLOOD_")
+        || key.starts_with("B2_")
+        || key == "HOME"
+        || key == "XDG_CACHE_HOME"
+        || key == "TMPDIR"
+        || key == "TEMP"
+        || key == "TMP"
+        || key == "LC_ALL"
+}
+
+/// Builds the scrubbed `KEY=VALUE` child environment for every benchmarked `blood` invocation.
+priv fn build_child_env(
+    inherited: [(str, str)],
+    dirs: EnvDirs,
+    std_store: StdStoreMode,
+    jobs: u64,
+) -> Vec<str> {
+    let env: Vec<str> = Vec.with_capacity(inherited.len() + 10u64)
+    for pair in inherited {
+        let k = pair.0
+        if k.len() == 0u64 || is_scrubbed_env_key(k) { continue }
+        env.push("${k}=${pair.1}")
+    }
+    env.push("HOME=${dirs.home}")
+    env.push("XDG_CACHE_HOME=${dirs.xdg}")
+    env.push("TMPDIR=${dirs.tmp}")
+    env.push("LC_ALL=C")
+    env.push("BLOOD_CACHE_DIR=${dirs.cache}")
+    env.push("BLOOD_OBJ_CACHE=${dirs.obj}")
+    env.push("BLOOD_DAEMON=0")
+    env.push("BLOOD_CALLS=off")
+    match std_store {
+        .Default => (),
+        .Disabled => env.push("BLOOD_STD_STORE=0"),
+        .Path { dir } => env.push("BLOOD_STD_STORE=${dir}"),
+    }
+    if jobs > 0u64 {
+        env.push("BLOOD_JOBS=${jobs}")
+    }
+    env
+}
+
+fn jfield(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? std.json.Value.Null
+}
+
+fn ju64(v: std.json.Value, key: str) -> u64 {
+    match jfield(v, key) {
+        .Number { value } => try {
+            std.text.parse_u64(value.text)?
+        } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        },
+        _ => 0u64,
+    }
+}
+
+fn jbool(v: std.json.Value, key: str) -> bool {
+    match jfield(v, key) {
+        .Bool { value } => value,
+        _ => false,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    match jfield(v, key) {
+        .Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+/// Parses the last `{"profile":...}` JSON line from compiler stderr.
+priv fn parse_profile_stderr(stderr_text: str) -> Option<ProfileSample> {
+    let last: str = ""
+    for line in std.text.lines(stderr_text) {
+        let trimmed = std.text.trim(line)
+        if trimmed.starts_with("{\"profile\":") {
+            last = trimmed
+        }
+    }
+    if last.len() == 0u64 { return .None }
+    let doc: std.json.Value = try {
+        std.json.decode_value_bytes(last, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !(doc is .Object { .. }) || ju64(doc, "profile") != 1u64 { return .None }
+
+    let check_ns: u64 = 0u64
+    let close_ns: u64 = 0u64
+    let emit_ns: u64 = 0u64
+    let lib_llvm_ns: u64 = 0u64
+    let link_ns: u64 = 0u64
+    let receipt_write_ns: u64 = 0u64
+    let receipt_write_bytes: u64 = 0u64
+    let emit_hits: u64 = 0u64
+    let emit_misses: u64 = 0u64
+    if jfield(doc, "stages") is .List { items } {
+        for i in 0..items.len() {
+            let st = items[i]
+            let name = jstr(st, "stage")
+            if name == "check" {
+                check_ns = ju64(st, "total_ns")
+            } else if name == "close" {
+                close_ns = ju64(st, "total_ns")
+            } else if name == "emit" {
+                emit_ns = ju64(st, "total_ns")
+                emit_hits = ju64(st, "hits")
+                emit_misses = ju64(st, "misses")
+            } else if name == "lib_llvm" {
+                lib_llvm_ns = ju64(st, "total_ns")
+            } else if name == "link" {
+                link_ns = ju64(st, "total_ns")
+            } else if name == "receipt_write" {
+                receipt_write_ns = ju64(st, "total_ns")
+                receipt_write_bytes = ju64(st, "bytes")
+            }
+        }
+    }
+    let em = jfield(doc, "emit")
+    let q = jfield(doc, "query")
+    .Some(ProfileSample {
+        profile_wall_ns: ju64(doc, "wall_ns"),
+        peak_rss_bytes: ju64(doc, "peak_rss_bytes"),
+        check_ns,
+        close_ns,
+        emit_ns,
+        lib_llvm_ns,
+        link_ns,
+        receipt_write_ns,
+        receipt_write_bytes,
+        emit_hits,
+        emit_misses,
+        compiled: ju64(em, "compiled"),
+        scan_hits: ju64(em, "scan_hits"),
+        scan_misses: ju64(em, "scan_misses"),
+        retries: ju64(q, "retries"),
+        staged_splices: ju64(q, "staged_splices"),
+        artifact_hit: jbool(em, "artifact_hit"),
+    })
+}
+
+/// Checks one run's cache contract and output SHA-256; returns `""` when valid, else a reason.
+priv fn check_parity(expect: Expect, p: ProfileSample, sha: str, cold_sha: str) -> str {
+    match expect {
+        .Cold => {
+            if p.artifact_hit { return "expected cold build, got artifact_hit=true" }
+            if p.compiled == 0u64 { return "expected compiled > 0 on cold build, got 0" }
+            ""
+        }
+        .NoopSeal => {
+            if !p.artifact_hit { return "expected artifact_hit=true on same-output noop" }
+            if p.compiled != 0u64 { return "expected compiled=0 on noop, got ${p.compiled}" }
+            if sha != cold_sha { return "output sha256 changed on noop" }
+            ""
+        }
+        .AllHit => {
+            if p.artifact_hit { return "expected emit all-hit, got artifact_hit=true" }
+            if p.compiled != 0u64 || p.emit_misses != 0u64 {
+                return "expected 0 misses/compiled, got misses=${p.emit_misses} compiled=${p.compiled}"
+            }
+            if p.emit_hits == 0u64 { return "expected emit_hits > 0 on all-hit build" }
+            if sha != cold_sha { return "output sha256 differs from cold build" }
+            ""
+        }
+        .EditMiss => {
+            if p.artifact_hit { return "expected rebuild on 1-line edit, got artifact_hit=true" }
+            if p.compiled == 0u64 { return "expected compiled >= 1 on 1-line edit, got 0" }
+            if sha == cold_sha { return "output sha256 matched cold build after 1-line edit" }
+            ""
+        }
+    }
+}
+
+/// Whether a repo-relative path should be excluded when staging the `todobackend` workspace.
+priv fn is_excluded_rel(rel: str, leaf: str) -> bool {
+    leaf == ".blood" || leaf == ".git" || rel == "pkg/http/h3" || rel == "pkg/sql/pg"
+}
+
+fn copy_tree(src_root: str, dst_root: str, rel: str) needs { std.sys.Fs } fails { BenchError } {
+    let src = "${src_root}/${rel}"
+    let dst = "${dst_root}/${rel}"
+    try {
+        std.sys.Fs.make_dir_all(dst)?
+        let entries = std.sys.Fs.list(src)?
+        for e in entries {
+            let child_rel = "${rel}/${e.name}"
+            if is_excluded_rel(child_rel, e.name) { continue }
+            match e.kind {
+                .Dir => copy_tree(src_root, dst_root, child_rel)?,
+                .File => {
+                    let _ = std.sys.Fs.copy_file("${src}/${e.name}", "${dst}/${e.name}")?
+                }
+                .Symlink => fail run_err("refusing symlink while staging: ${child_rel}"),
+                .Other => fail run_err("refusing non-regular entry while staging: ${child_rel}"),
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail run_err("failed to stage ${rel}: ${kind}"),
+        _ => ?,
+    }
+}
+
+/// Stages `bench/everyday/todobackend` and its required packages into `ws`.
+priv fn stage_workspace(repo: str, ws: str, include_std: bool) needs { std.sys.Fs } fails { BenchError } {
+    if include_std {
+        copy_tree(repo, ws, "std")?
+    }
+    for pkg in STAGED_PKGS {
+        copy_tree(repo, ws, "pkg/${pkg}")?
+    }
+    copy_tree(repo, ws, "bench/everyday/todobackend")?
+    let manifest = if include_std {
+        "Workspace {\n    members: [\"std\", \"pkg/**\", \"bench/everyday/todobackend\"]\n}\n"
+    } else {
+        "Workspace {\n    members: [\"pkg/**\", \"bench/everyday/todobackend\"]\n}\n"
+    }
+    try {
+        std.sys.Fs.write_atomic("${ws}/workspace.blood", manifest)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail run_err("failed to write workspace.blood: ${kind}"),
+    }
+}
+
+fn create_scratch_root(parent: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { BenchError } {
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail run_err("cannot create scratch parent ${parent}: ${kind}"),
+    }
+    let seed = std.sys.Clock.now()
+    for attempt in 0..16u64 {
+        let (pid, nonce) = std.sys.Fs.temp_seed("rebuild")
+        let cand = "${parent}/blood-rebuild-${pid}-${seed}-${nonce}-${attempt}"
+        let created: bool = try {
+            std.sys.Fs.create_dir_mode(cand, 448u32)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.Exists {
+                false
+            } else {
+                fail run_err("cannot create scratch dir ${cand}: ${kind}")
+            },
+        }
+        if created { return cand }
+    }
+    fail run_err("could not allocate a unique scratch dir under ${parent}")
+}
+
+fn make_run_dirs(root: str) -> RunDirs needs { std.sys.Fs } fails { BenchError } {
+    let d = RunDirs {
+        root: root.clone(),
+        ws: "${root}/ws",
+        db: "${root}/db",
+        env: EnvDirs {
+            home: "${root}/home",
+            xdg: "${root}/xdg",
+            tmp: "${root}/tmp",
+            cache: "${root}/cache",
+            obj: "${root}/obj",
+        },
+        logs: "${root}/logs",
+        out: "${root}/out",
+    }
+    let dirs: [str; 9] = [
+        d.ws.clone(), d.db.clone(), d.env.home.clone(), d.env.xdg.clone(), d.env.tmp.clone(),
+        d.env.cache.clone(), d.env.obj.clone(), d.logs.clone(), d.out.clone(),
+    ]
+    for p in dirs {
+        try {
+            std.sys.Fs.make_dir_all(p)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail run_err("cannot create ${p}: ${kind}"),
+        }
+    }
+    d
+}
+
+fn resolve_blood(arg: str) -> str needs { std.sys.Fs, std.sys.Env } fails { BenchError } {
+    let raw = if std.text.contains(arg, "/") {
+        arg.clone()
+    } else {
+        match std.sys.which(arg, .BinaryOnly) {
+            .Some(found) => found,
+            .None => fail run_err("compiler '${arg}' not found on PATH (pass --blood PATH)"),
+        }
+    }
+    let path = try {
+        std.sys.Fs.resolve(raw)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail run_err("cannot resolve --blood '${arg}': ${kind}"),
+    }
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail run_err("cannot stat compiler '${path}': ${kind}"),
+    }
+    if !(st.kind is .File) {
+        fail run_err("compiler path is not a regular file: '${path}'")
+    }
+    path
+}
+
+fn probe_version(blood: str, env: [str]) -> str needs { std.sys.Process } fails { BenchError } {
+    let cmd = std.sys.command(blood)
+    std.sys.arg(mut cmd, "--version")
+    let ev: Vec<str> = Vec.with_capacity(env.len())
+    for e in env { ev.push(e.clone()) }
+    cmd.env = .Some(ev)
+    cmd.stderr = .Null
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail run_err("failed to spawn '${blood} --version': ${kind}"),
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        fail run_err("'${blood} --version' exited non-zero")
+    }
+    std.text.trim(out.stdout)
+}
+
+fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { BenchError } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail run_err("failed to read output binary ${path}: ${kind}"),
+    }
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}
+
+fn read_text_or_err(path: str) -> str needs { std.sys.Fs } fails { BenchError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail run_err("failed to read ${path}: ${kind}"),
+        std.Malformed { .. } => fail run_err("non-UTF-8 content in ${path}"),
+    }
+}
+
+fn write_text_or_err(path: str, text: str) needs { std.sys.Fs } fails { BenchError } {
+    try {
+        std.sys.Fs.write_atomic(path, text)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail run_err("failed to write ${path}: ${kind}"),
+    }
+}
+
+fn exit_label(e: std.sys.Exit) -> str {
+    match e {
+        .Code { code } => "exit ${code}",
+        .Signal { number } => "signal ${number}",
+        .Unknown => "unknown exit",
+    }
+}
+
+fn run_build(
+    blood: str,
+    dirs: RunDirs,
+    env: [str],
+    tag: str,
+    out_bin: str,
+    expect: Expect,
+    cold_sha: str,
+) -> RunSample needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BenchError } {
+    let out_log = "${dirs.logs}/${tag}.out"
+    let err_log = "${dirs.logs}/${tag}.err"
+    let cmd = std.sys.command(blood)
+    std.sys.arg(mut cmd, "--db")
+    std.sys.arg(mut cmd, dirs.db)
+    std.sys.arg(mut cmd, "--self-profile-json")
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, "--dev")
+    std.sys.arg(mut cmd, TARGET_ENTRY)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, out_bin)
+    std.sys.in_dir(mut cmd, dirs.ws)
+    let ev: Vec<str> = Vec.with_capacity(env.len())
+    for e in env { ev.push(e.clone()) }
+    cmd.env = .Some(ev)
+    cmd.stdout = .File { path: out_log }
+    cmd.stderr = .File { path: err_log.clone() }
+
+    let t0 = std.sys.Clock.now()
+    let res = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail run_err("${tag}: failed to spawn compiler: ${kind}"),
+    }
+    let t1 = std.sys.Clock.now()
+    let wall_ns = if t1 > t0 { t1 - t0 } else { 0u64 }
+
+    let err_text = read_text_or_err(err_log)?
+    if !(res.status is .Code { code: 0u8 }) {
+        let first_line = ""
+        for l in std.text.lines(err_text) {
+            let t = std.text.trim(l)
+            if t.len() > 0u64 && !t.starts_with("{\"profile\":") {
+                first_line = t
+                break
+            }
+        }
+        fail run_err("${tag}: compiler failed (${exit_label(res.status)}): ${first_line}")
+    }
+    let .Some(profile) = parse_profile_stderr(err_text) else {
+        fail run_err("${tag}: missing --self-profile-json line in compiler stderr")
+    }
+    let sha = sha256_file(out_bin)?
+    let reason = check_parity(expect, profile, sha, cold_sha)
+    let ok = reason.len() == 0u64
+    RunSample { wall_ns, sha256: sha, ok, reason, profile }
+}
+
+fn summarize(name: str, move samples: Vec<RunSample>, mut failures: Vec<str>) -> ScenarioRow {
+    let n = samples.len()
+    let walls: Vec<u64> = Vec.with_capacity(n)
+    let pwalls: Vec<u64> = Vec.with_capacity(n)
+    let rss: Vec<u64> = Vec.with_capacity(n)
+    let chk: Vec<u64> = Vec.with_capacity(n)
+    let cls: Vec<u64> = Vec.with_capacity(n)
+    let em: Vec<u64> = Vec.with_capacity(n)
+    let llvm: Vec<u64> = Vec.with_capacity(n)
+    let lnk: Vec<u64> = Vec.with_capacity(n)
+    let rw_ns: Vec<u64> = Vec.with_capacity(n)
+    let rw_b: Vec<u64> = Vec.with_capacity(n)
+    let comp: Vec<u64> = Vec.with_capacity(n)
+    let ret: Vec<u64> = Vec.with_capacity(n)
+    let spl: Vec<u64> = Vec.with_capacity(n)
+    let ok = n > 0u64
+    let min_w: u64 = 0u64
+    let max_w: u64 = 0u64
+    for i in 0..n {
+        let s = samples[i]
+        if i == 0u64 || s.wall_ns < min_w { min_w = s.wall_ns }
+        if i == 0u64 || s.wall_ns > max_w { max_w = s.wall_ns }
+        if !s.ok {
+            ok = false
+            failures.push("${name}[${i + 1u64}]: ${s.reason}")
+        }
+        walls.push(s.wall_ns)
+        pwalls.push(s.profile.profile_wall_ns)
+        rss.push(s.profile.peak_rss_bytes)
+        chk.push(s.profile.check_ns)
+        cls.push(s.profile.close_ns)
+        em.push(s.profile.emit_ns)
+        llvm.push(s.profile.lib_llvm_ns)
+        lnk.push(s.profile.link_ns)
+        rw_ns.push(s.profile.receipt_write_ns)
+        rw_b.push(s.profile.receipt_write_bytes)
+        comp.push(s.profile.compiled)
+        ret.push(s.profile.retries)
+        spl.push(s.profile.staged_splices)
+    }
+    ScenarioRow {
+        scenario: name.clone(),
+        runs: n,
+        ok,
+        median_wall_ns: median_u64(walls.view_of()),
+        min_wall_ns: min_w,
+        max_wall_ns: max_w,
+        median_profile_wall_ns: median_u64(pwalls.view_of()),
+        median_peak_rss_bytes: median_u64(rss.view_of()),
+        median_check_ns: median_u64(chk.view_of()),
+        median_close_ns: median_u64(cls.view_of()),
+        median_emit_ns: median_u64(em.view_of()),
+        median_lib_llvm_ns: median_u64(llvm.view_of()),
+        median_link_ns: median_u64(lnk.view_of()),
+        median_receipt_write_ns: median_u64(rw_ns.view_of()),
+        median_receipt_write_bytes: median_u64(rw_b.view_of()),
+        median_compiled: median_u64(comp.view_of()),
+        median_retries: median_u64(ret.view_of()),
+        median_staged_splices: median_u64(spl.view_of()),
+        samples: move samples,
+    }
+}
+
+/// Formats nanoseconds as milliseconds rounded to one decimal place.
+priv fn fmt_ms(ns: u64) -> str {
+    let tenths = (ns / 100_000u64) + (if ns % 100_000u64 >= 50_000u64 { 1u64 } else { 0u64 })
+    "${tenths / 10u64}.${tenths % 10u64}"
+}
+
+fn fmt_mib(bytes: u64) -> str {
+    let whole = bytes / 1_048_576u64
+    let rem = bytes % 1_048_576u64
+    let frac = (rem * 10u64 + 524_288u64) / 1_048_576u64
+    if frac == 10u64 { "${whole + 1u64}.0" } else { "${whole}.${frac}" }
+}
+
+/// Formats a compact plain-text summary table for `rep`.
+priv fn format_table(rep: BenchReport) -> str {
+    let out = "suite=${rep.suite} entry=${rep.entry} compiler=\"${rep.compiler_version}\" jobs=${rep.jobs} runs=${rep.runs} all_ok=${rep.all_ok}\n"
+    out.push("scenario\tn\tok\twall_ms\tmin_ms\tmax_ms\tcheck_ms\tclose_ms\temit_ms\tllvm_ms\tlink_ms\trw_ms\trw_bytes\trss_mib\tcompiled\n")
+    for r in rep.rows.view_of() {
+        out.push("${r.scenario}\t${r.runs}\t${r.ok}\t${fmt_ms(r.median_wall_ns)}\t${fmt_ms(r.min_wall_ns)}\t${fmt_ms(r.max_wall_ns)}\t${fmt_ms(r.median_check_ns)}\t${fmt_ms(r.median_close_ns)}\t${fmt_ms(r.median_emit_ns)}\t${fmt_ms(r.median_lib_llvm_ns)}\t${fmt_ms(r.median_link_ns)}\t${fmt_ms(r.median_receipt_write_ns)}\t${r.median_receipt_write_bytes}\t${fmt_mib(r.median_peak_rss_bytes)}\t${r.median_compiled}\n")
+    }
+    for f in rep.failures.view_of() {
+        out.push("FAIL: ${f}\n")
+    }
+    out
+}
+
+fn settle(ms: u64) needs { std.sys.Clock } {
+    if ms > 0u64 {
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    }
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn run_suite(opts: Options) -> BenchReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { BenchError } {
+    let repo = try {
+        std.sys.Fs.resolve(opts.repo)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail run_err("cannot resolve --repo '${opts.repo}': ${kind}"),
+    }
+    let blood = resolve_blood(opts.blood)?
+    let std_store: StdStoreMode = match opts.std_store {
+        .Default => .Default,
+        .Disabled => .Disabled,
+        .Path { dir } => {
+            let resolved = try {
+                std.sys.Fs.resolve(dir)?
+            } catch {
+                std.sys.IoError { kind, .. } => fail run_err("cannot resolve --std-store '${dir}': ${kind}"),
+            }
+            .Path { dir: resolved }
+        }
+    }
+    let stage_std = std_store is .Disabled
+    let parent = if opts.work_dir.len() > 0u64 {
+        try {
+            std.sys.Fs.resolve(opts.work_dir)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail run_err("cannot resolve --work-dir '${opts.work_dir}': ${kind}"),
+        }
+    } else {
+        std.sys.temp_dir()
+    }
+    let root = create_scratch_root(parent)?
+    let keep = opts.keep_work
+    defer {
+        if !keep {
+            let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    if keep {
+        std.sys.Stdio.eprintln("rebuild-bench: work dir ${root}")
+    }
+
+    let dirs = make_run_dirs(root)?
+    stage_workspace(repo, dirs.ws, stage_std)?
+
+    let main_path = "${dirs.ws}/${MAIN_REL}"
+    let dep_path = "${dirs.ws}/${DEP_REL}"
+    let main_orig = read_text_or_err(main_path)?
+    let dep_orig = read_text_or_err(dep_path)?
+    if replace_unique(main_orig, MAIN_ANCHOR, MAIN_ANCHOR) is .None {
+        fail run_err("expected unique edit anchor in ${MAIN_REL}")
+    }
+    if replace_unique(dep_orig, DEP_ANCHOR, DEP_ANCHOR) is .None {
+        fail run_err("expected unique edit anchor in ${DEP_REL}")
+    }
+
+    let inherited = std.sys.Env.vars()
+    let env = build_child_env(inherited.view_of(), dirs.env, std_store, opts.jobs)
+    let version = probe_version(blood, env.view_of())?
+
+    let todo_bin = "${dirs.out}/todo"
+    let failures: Vec<str> = []
+    let rows: Vec<ScenarioRow> = []
+
+    // 1. Cold build.
+    let cold_sample = run_build(blood, dirs, env.view_of(), "cold", todo_bin, .Cold, "")?
+    let cold_sha = cold_sample.sha256.clone()
+    rows.push(summarize("cold", [move cold_sample], mut failures))
+
+    // Settle filesystem stat marks, then run one untimed warmup of each no-op path.
+    settle(opts.settle_ms)
+    let _ = run_build(blood, dirs, env.view_of(), "warmup_noop", todo_bin, .NoopSeal, cold_sha)?
+    let warm_new = "${dirs.out}/todo_warmup"
+    let _ = run_build(blood, dirs, env.view_of(), "warmup_newout", warm_new, .AllHit, cold_sha)?
+    remove_quiet(warm_new)
+    settle(opts.settle_ms)
+
+    // 2. Same-output no-op (product-seal hit).
+    let noop_samples: Vec<RunSample> = Vec.with_capacity(opts.runs)
+    for r in 0..opts.runs {
+        noop_samples.push(run_build(blood, dirs, env.view_of(), "noop_${r + 1u64}", todo_bin, .NoopSeal, cold_sha)?)
+    }
+    rows.push(summarize("noop", move noop_samples, mut failures))
+
+    // 3. Fresh-output no-op (all-hit emit + link, no product seal for the new path).
+    let newout_samples: Vec<RunSample> = Vec.with_capacity(opts.runs)
+    for r in 0..opts.runs {
+        let out_r = "${dirs.out}/todo_new_${r + 1u64}"
+        let s = run_build(blood, dirs, env.view_of(), "noop_newout_${r + 1u64}", out_r, .AllHit, cold_sha)?
+        remove_quiet(out_r)
+        newout_samples.push(move s)
+    }
+    rows.push(summarize("noop_newout", move newout_samples, mut failures))
+
+    // 4. Distinct 1-line edits in the app entry file, then revert to the original text.
+    let main_samples: Vec<RunSample> = Vec.with_capacity(opts.runs)
+    for r in 0..opts.runs {
+        let repl = "\"starting on http://127.0.0.1:3000 run-${r + 1u64}\""
+        let .Some(edited) = replace_unique(main_orig, MAIN_ANCHOR, repl) else {
+            fail run_err("failed to apply edit to ${MAIN_REL}")
+        }
+        write_text_or_err(main_path, edited)?
+        main_samples.push(run_build(blood, dirs, env.view_of(), "edit_main_${r + 1u64}", todo_bin, .EditMiss, cold_sha)?)
+    }
+    rows.push(summarize("edit_main", move main_samples, mut failures))
+
+    write_text_or_err(main_path, main_orig)?
+    let rev_main = run_build(blood, dirs, env.view_of(), "revert_main", todo_bin, .AllHit, cold_sha)?
+    rows.push(summarize("revert_main", [move rev_main], mut failures))
+
+    // 5. Distinct 1-line edits in a transitive dependency (bsqlite DDL), then revert.
+    let dep_samples: Vec<RunSample> = Vec.with_capacity(opts.runs)
+    for r in 0..opts.runs {
+        let repl = "d.expect(\"TABLE_RUN_${r + 1u64}\")?"
+        let .Some(edited) = replace_unique(dep_orig, DEP_ANCHOR, repl) else {
+            fail run_err("failed to apply edit to ${DEP_REL}")
+        }
+        write_text_or_err(dep_path, edited)?
+        dep_samples.push(run_build(blood, dirs, env.view_of(), "edit_dep_${r + 1u64}", todo_bin, .EditMiss, cold_sha)?)
+    }
+    rows.push(summarize("edit_dep", move dep_samples, mut failures))
+
+    write_text_or_err(dep_path, dep_orig)?
+    let rev_dep = run_build(blood, dirs, env.view_of(), "revert_dep", todo_bin, .AllHit, cold_sha)?
+    rows.push(summarize("revert_dep", [move rev_dep], mut failures))
+
+    let all_ok = failures.len() == 0u64
+    BenchReport {
+        schema: 1u64,
+        suite: "rebuild-http-sqlite",
+        entry: TARGET_ENTRY,
+        compiler_version: version,
+        jobs: opts.jobs,
+        runs: opts.runs,
+        settle_ms: opts.settle_ms,
+        stage_std,
+        cold_sha256: cold_sha,
+        all_ok,
+        failures: move failures,
+        rows: move rows,
+    }
+}
+
+fn collect_args() -> Vec<str> needs { std.sys.Env } {
+    let args: Vec<str> = []
+    let i: u64 = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => {
+                args.push(a)
+                i += 1u64
+            }
+            .None => break,
+        }
+    }
+    args
+}
+
+fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { BenchError } {
+    let args = collect_args()
+    let opts = parse_args(args.view_of(), std.sys.Env.var_non_empty("BLOOD"), std.sys.Env.var_non_empty("BLOOD_STD_STORE"))?
+    let rep = run_suite(opts)?
+    let json = "${std.json.encode(rep)}\n"
+    if opts.out_path.len() > 0u64 {
+        write_text_or_err(opts.out_path, json)?
+    }
+    let payload = match opts.format {
+        .Json => json,
+        .Table => format_table(rep),
+    }
+    try {
+        std.sys.Stdio.write_out(payload)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail run_err("failed to write stdout: ${kind}"),
+    }
+    if rep.all_ok { 0u8 } else { 3u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run_cli()?
+        } catch {
+            BenchError { code, message } => if code == 0u8 {
+                try { std.sys.Stdio.write_out(message)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+            } else {
+                std.sys.Stdio.eprintln("rebuild-bench: ${message}")
+                code
+            }
+        }
+    }
+}

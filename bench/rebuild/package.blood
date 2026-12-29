@@ -1,0 +1,6 @@
+/// `bench/rebuild`: standalone pure-Blood 1-line `--dev` rebuild benchmark over `bench/everyday/todobackend`.
+Package {
+    name: "rebuild-bench"
+    src: "."
+    entry: "bench.rebuild.main"
+}
