@@ -1568,14 +1568,17 @@ test "a Dev build defaults to in-process libLLVM on Linux when installed and hon
         let saved_dev = blood.drive_core.env_text("BLOOD_DEV_CC")
         let saved_cc = blood.drive_core.env_text("BLOOD_CC")
         let saved_verify = blood.drive_core.env_text("BLOOD_VERIFY")
+        let saved_cpu = blood.drive_core.env_text("BLOOD_CPU")
         defer {
             blood.drive_core.host_setenv("BLOOD_DEV_CC", saved_dev)
             blood.drive_core.host_setenv("BLOOD_CC", saved_cc)
             blood.drive_core.host_setenv("BLOOD_VERIFY", saved_verify)
+            blood.drive_core.host_setenv("BLOOD_CPU", saved_cpu)
         }
         blood.drive_core.host_setenv("BLOOD_DEV_CC", "")
         blood.drive_core.host_setenv("BLOOD_CC", "")
         blood.drive_core.host_setenv("BLOOD_VERIFY", "")
+        blood.drive_core.host_setenv("BLOOD_CPU", "")
         let cc_path = blood.drive_core.cc_program()
         let target = blood.drive_core.host_target_triple()
         // Unsupported and Windows targets stay on clang; wasm32 follows the Linux default.
@@ -1646,6 +1649,71 @@ test "a Dev build defaults to in-process libLLVM on Linux when installed and hon
         // A Linux musl x86_64 cdylib needing gnu2 TLS dialect stays on clang.
         let cdylib_info = emit_cc_digest_for(cc_path, "x86_64-unknown-linux-musl", blood.drive_core.EmitPurpose.Dev, blood.drive_core.LinkKind.CDylib)?
         assert cdylib_info.backend is CcBackend.Clang
+    }
+}
+
+@target(os: "linux")
+test "wasm32 Dev and Test fall back to clang when located libLLVM lacks WebAssembly exports" {
+    provide { std.os.Libc, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("emit-cc-wasm-host-only-libllvm")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved: Vec<(str, str)> = []
+        for k in ["BLOOD_LIBLLVM", "BLOOD_LLVM_DLL", "BLOOD_DEV_CC", "BLOOD_TEST_CC", "BLOOD_CC", "BLOOD_CACHE_DIR"] {
+            saved.push((k.clone(), blood.drive_core.env_text(k)))
+            blood.drive_core.host_setenv(k, "")
+        }
+        defer {
+            for i in 0u64..saved.len() { blood.drive_core.host_setenv(saved[i].0, saved[i].1) }
+        }
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", "$dir/cache")
+
+        let host_cc = libllvm_test_find_cc()
+        assert host_cc != ""
+        let four = "void LLVMInitializeWebAssemblyTargetInfo(void){}\nvoid LLVMInitializeWebAssemblyTarget(void){}\nvoid LLVMInitializeWebAssemblyTargetMC(void){}\nvoid LLVMInitializeWebAssemblyAsmPrinter(void){}\n"
+        let vmap = "$dir/ver.map"
+        std.os.replace_file(vmap, "V1 { global: LLVMInitializeWebAssembly*; local: *; };\nV2 {} V1;\n", std.os.Durability.RenameOnly)?
+        let cases: Vec<(str, str, str, bool)> = [
+            ("host", "void LLVMInitializeX86TargetInfo(void){}\n", "-Wl,--hash-style=gnu", false),
+            ("part", "$four\nextern void LLVMInitializeWebAssemblyAsmParser(void);\nvoid *r(void){return (void*)&LLVMInitializeWebAssemblyAsmParser;}\n", "-Wl,--hash-style=gnu", false),
+            ("hver", "$four\nvoid old_ap(void){}\n__asm__(\".symver old_ap, LLVMInitializeWebAssemblyAsmParser@V1\");\n", "-Wl,--hash-style=gnu,--version-script=$vmap", false),
+            ("full_sysv", "$four\nvoid LLVMInitializeWebAssemblyAsmParser(void){}\n", "-Wl,--hash-style=sysv", false),
+            ("full_gnu", "$four\nvoid LLVMInitializeWebAssemblyAsmParser(void){}\n", "-Wl,--hash-style=gnu", true),
+        ]
+        for case in cases {
+            let c = "$dir/${case.0}.c"
+            let so = "$dir/lib${case.0}.so"
+            std.os.replace_file(c, case.1, std.os.Durability.RenameOnly)?
+            assert libllvm_test_run_cc([host_cc.clone(), "-shared", "-fPIC", case.2.clone(), c, "-o", so.clone()])
+            assert libllvm_elf_exports_arch(so, .Wasm32) == case.3
+        }
+        let bad = "$dir/not_elf.so"
+        std.os.replace_file(bad, "not an elf shared object", std.os.Durability.RenameOnly)?
+        assert !libllvm_elf_exports_arch(bad, .Wasm32)
+        let host_so = "$dir/libhost.so"
+        let part_so = "$dir/libpart.so"
+
+        // Host-only libLLVM alongside a Wasm-capable clang picks clang identity before lookup.
+        let wasm_cc = blood.drive_core.cc_program_for(blood.drive_core.WASM32_UNKNOWN)
+        let want_dev = emit_cc_digest_clang(wasm_cc, "wasm32-unknown-unknown", .Dev)?
+        blood.drive_core.host_setenv("BLOOD_LIBLLVM", host_so)
+        let dev_info = emit_cc_digest(wasm_cc, "wasm32-unknown-unknown", .Dev)?
+        assert dev_info.backend is CcBackend.Clang && dev_info.digest.eq(want_dev.digest)
+        assert emit_cc_digest(wasm_cc, "wasm32-wasip1", .Dev)?.backend is CcBackend.Clang
+        assert emit_cc_digest(wasm_cc, "wasm32-unknown-unknown", .Test)?.backend is CcBackend.Clang
+        assert emit_cc_digest_portable(wasm_cc, "wasm32-unknown-unknown", .Dev)?.backend is CcBackend.Clang
+        if blood.drive_core.check_cc_supports_target(emit_toolchain_cache_dir(), wasm_cc, blood.drive_core.WASM32_UNKNOWN) is .None {
+            let dev_id = cc_identity_from_digest(dev_info)
+            let (plan, bytes_hex) = emit_cc_test_plan("wasm32-unknown-unknown")
+            let run = compile_objects_keeping(plan, emit_cc_test_cfg(wasm_cc, dev_id)?, "$dir/objs", false)?
+            let wb = provide { std.sys.Host } { std.sys.Fs.read(emit_obj_path("$dir/objs", dev_id, bytes_hex))? }
+            assert run.compiled == 1u64 && wb.len() >= 4 && wb[0] == 0u8 && wb[1] == 0x61u8 && wb[2] == 0x73u8 && wb[3] == 0x6du8
+        }
+        blood.drive_core.host_setenv("BLOOD_LIBLLVM", part_so)
+        assert emit_cc_digest(wasm_cc, "wasm32-unknown-unknown", .Dev)?.backend is CcBackend.Clang
+        // Explicit BLOOD_DEV_CC=libllvm bypasses the automatic export gate (do not load host_so).
+        blood.drive_core.host_setenv("BLOOD_LIBLLVM", host_so)
+        blood.drive_core.host_setenv("BLOOD_DEV_CC", "libllvm")
+        assert emit_cc_digest(wasm_cc, "wasm32-unknown-unknown", .Dev)?.backend is CcBackend.LibLlvm
     }
 }
 
