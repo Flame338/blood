@@ -1258,7 +1258,7 @@ priv fn check_use(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, site:
     // A `mut` projection reaches the callee as a borrow, so a call that writes through it keeps
     // the value in place; an intrinsic (a `buf` push, set or truncate) moves or drops elements
     // in place, and a store replaces the value, so neither is a borrow (Pain #136).
-    let borrowing = write && !take && (ctx.g.ops.rows[blood.Ordinal.index(id)] is blood.cfg.Op.Call | blood.cfg.Op.SpliceMut)
+    let borrowing = write && !take && (ctx.g.ops.rows[blood.Ordinal.index(id)] is blood.cfg.Op.Call | blood.cfg.Op.SpliceMut | blood.cfg.Op.Closure)
     check_authority(ctx, cur, u.place, write, take, borrowing, id, mut out)?
     {
         let steps = ctx.domains.tree.paths[blood.Ordinal.index(path)].steps

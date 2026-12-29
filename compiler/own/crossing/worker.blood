@@ -330,7 +330,7 @@ priv fn cx_fill_source(g: blood.cfg.Cfg, place: blood.cfg.PlaceId) -> Option<blo
 
 /// The closure literal a worker operand names, through at most `CX_WORKER_HOPS` reads of
 /// uniquely filled locals; `None` for a callable this body cannot trace (unknown or reassigned).
-priv fn cx_worker_closure(g: blood.cfg.Cfg, defs: Vec<Option<blood.cfg.OpId>>, arg: blood.cfg.Arg) -> Option<blood.ClosureId> {
+priv fn cx_worker_closure_op(g: blood.cfg.Cfg, defs: Vec<Option<blood.cfg.OpId>>, arg: blood.cfg.Arg) -> Option<(blood.ClosureId, blood.cfg.OpId)> {
     let cur = arg
     for _hop in 0..CX_WORKER_HOPS {
         let place: blood.cfg.PlaceId = match cur {
@@ -338,20 +338,27 @@ priv fn cx_worker_closure(g: blood.cfg.Cfg, defs: Vec<Option<blood.cfg.OpId>>, a
             blood.cfg.Arg.Temp { temp } => {
                 let ti = blood.Ordinal.index(temp)
                 let def: Option<blood.cfg.OpId> = if ti < defs.len() { defs[ti] } else { Option<blood.cfg.OpId>.None }
-                let Option.Some(d) = def else { return Option<blood.ClosureId>.None }
+                let Option.Some(d) = def else { return Option<(blood.ClosureId, blood.cfg.OpId)>.None }
                 match g.ops.rows[blood.Ordinal.index(d)] {
-                    blood.cfg.Op.Closure { closure, .. } => return Option.Some(closure)
+                    blood.cfg.Op.Closure { closure, .. } => return Option.Some((closure, d))
                     blood.cfg.Op.Read { site, .. } => g.uses.rows[blood.Ordinal.index(site)].place
-                    _ => return Option<blood.ClosureId>.None
+                    _ => return Option<(blood.ClosureId, blood.cfg.OpId)>.None
                 }
             }
         }
         match cx_fill_source(g, place) {
             Option.Some(src) => { cur = blood.cfg.Arg.Temp { temp: src } }
-            Option.None => return Option<blood.ClosureId>.None
+            Option.None => return Option<(blood.ClosureId, blood.cfg.OpId)>.None
         }
     }
-    Option<blood.ClosureId>.None
+    Option<(blood.ClosureId, blood.cfg.OpId)>.None
+}
+
+priv fn cx_worker_closure(g: blood.cfg.Cfg, defs: Vec<Option<blood.cfg.OpId>>, arg: blood.cfg.Arg) -> Option<blood.ClosureId> {
+    match cx_worker_closure_op(g, defs, arg) {
+        .Some((ci, _)) => .Some(ci)
+        .None => .None
+    }
 }
 
 /// `Tasks.fork(frame, job)`: a moved capture (or a job's `ForkPublish` / `CellStoreAt` payload)
@@ -463,14 +470,21 @@ priv fn cx_task_packet_ty(g: blood.cfg.Cfg, ty: blood.TyId) -> bool {
 /// no nested `Op.Closure`, no `spliced_calls`, no `Op.Call` except `Callee.Local` targeting one of
 /// those validated captured closure formals, and no `Op.Intrinsic` other than `CellLoadAt` or
 /// `CellStoreAt` with `Portable` payload types.
+priv fn cx_is_unprojected_local_capture(g: blood.cfg.Cfg, site: blood.cfg.UseId, cap: blood.LocalId) -> bool {
+    let cap_place = g.place_view(g.use_site(site).place)
+    cap_place.steps.len() == 0 && cap_place.root is .Local { local } && local == cap
+}
+
 priv fn cx_thread_spawn(g: blood.cfg.Cfg, root: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Option<u32>, scope: CrossingScope, env: blood.Sigs, mut m: TypeMemo, oracle: CalleeOracle, defs: Vec<Option<blood.cfg.OpId>>, op: blood.cfg.OpId, args: Vec<blood.cfg.Arg>, mut bounds: Vec<blood.SlotBound>) -> Option<blood.WorkerViolation> fails { blood.Unsupported } {
     if args.len() < 1 { fail mode_bad(.Whole) }
     if !cx_task_packet_ty(g, sg_arg_ty(g, args[0])) { return cx_detached_capture() }
-    let ci = cx_worker_closure(g, defs, args[0]) ?? return cx_detached_capture()
+    let .Some((ci, made_op)) = cx_worker_closure_op(g, defs, args[0]) else { return cx_detached_capture() }
     if blood.Ordinal.index(ci) >= g.closures.rows.len() { fail mode_bad(.Whole) }
+    let blood.cfg.Op.Closure { captures: cap_sites, .. } = g.ops.rows[blood.Ordinal.index(made_op)] else { return cx_detached_capture() }
     let cl = g.closure(ci)
     if cl.params.len() != 0 || cl.inline is .Some || !(cl.adapter is .None) { return cx_detached_capture() }
     if !(cl.body.type_node(cl.ret) is .Some(.Unit)) { return cx_detached_capture() }
+    if cap_sites.len() != 0 && cap_sites.len() != cl.captures.len() { return cx_detached_capture() }
     if cl.capture_modes.len() != 0 && cl.capture_modes.len() != cl.captures.len() { return cx_detached_capture() }
     let pending: Vec<blood.SlotBound> = []
     let entries: Vec<u32> = []
@@ -479,6 +493,9 @@ priv fn cx_thread_spawn(g: blood.cfg.Cfg, root: blood.cfg.Cfg, owner: blood.cfg.
         let cap = cl.captures[k]
         let idx = blood.Ordinal.index(cap)
         if idx >= g.locals.rows.len() { fail mode_bad(.Whole) }
+        if k < cap_sites.len() && !cx_is_unprojected_local_capture(g, cap_sites[k], cap) {
+            return cx_detached_capture()
+        }
         let how: blood.Binder = if k < cl.capture_modes.len() { cl.capture_modes[k] } else { .View }
         if !(how is .View) { return cx_detached_capture() }
         let loc = g.local_of(cap)

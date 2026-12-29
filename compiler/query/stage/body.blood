@@ -313,6 +313,17 @@ priv fn splice_into<R: blood_core.Reads + FrontReads>(mut ctx: R, mut g: blood.c
     .None
 }
 
+priv fn narrow_into(mut g: blood.cfg.Cfg, env: blood.Sigs) -> Option<ConductFault> {
+    if g.closures.rows.len() == 0 { return .None }
+    try {
+        let _ = blood.cfg.narrow_closures(mut g, env)?
+        .None
+    } catch {
+        blood.Unsupported { feature, site } =>
+            .Some(.Unsupported { stage: .Access, gap: blood.Unsupported { feature, site } })
+    }
+}
+
 @derive(Copy)
 priv struct BodyShape { priv is_template: bool, priv has_closures: bool, priv has_contract_bounds: bool }
 
@@ -572,6 +583,16 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
             if row >= env.lineages.len() || row >= env.defs.len() { fail blood_core.ReadFault.Inconsistent }
             slot_lineages.push(qt_lineage(env.lineages[row]))
             slot_hashes.push(env.defs[row])
+        }
+    } else if body_has_closures(cfg, ops) {
+        if narrow_into(mut cfg, env) is .Some(fault) {
+            return body_refuse(mut ctx, id, fault)?
+        }
+        for i in 0..ops.len() {
+            if ops[i].closures.rows.len() == 0 { continue }
+            if narrow_into(mut ops[i], env) is .Some(fault) {
+                return body_refuse(mut ctx, id, fault)?
+            }
         }
     }
     // A layer a bundle supplies publishes its summary under a slot of its own, which its evidence

@@ -1,0 +1,582 @@
+namespace blood.cfg
+
+@derive(Copy, Eq)
+priv struct NarrowFieldStep {
+    priv index: u32
+    priv ty: blood.TyId
+}
+
+priv struct NarrowAccess {
+    priv steps: Vec<NarrowFieldStep>
+    priv ty: blood.TyId
+    priv mode: blood.Binder
+}
+
+priv struct NarrowPiece {
+    priv steps: Vec<NarrowFieldStep>
+    priv ty: blood.TyId
+    priv mode: blood.Binder
+    priv new_local: blood.LocalId
+}
+
+priv fn narrow_struct_step_safe(types: blood.Types, env: blood.Sigs, ty: blood.TyId) -> bool {
+    let ti = blood.Ordinal.index(ty)
+    if ti >= types.nodes.len() { return false }
+    match types.nodes[ti] {
+        .Tuple { .. } => true
+        .Named { slot, .. } => {
+            let .Some(row) = blood.row_at(env, slot) else { return false }
+            let ru = row.to_u64()
+            if ru >= env.sig_count() { return false }
+            match env.sig_view(ru).node {
+                .Struct { origin, repr, interior_mut, .. } =>
+                    !(repr is .Union)
+                        && !interior_mut
+                        && !blood.is_interior_mut_origin(origin)
+                        && origin != blood.STD_TASKS_SCOPE_FRAME_ORIGIN
+                        && origin != blood.STD_TASKS_TASK_ORIGIN
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn narrow_place_chain_rows(places: [Place], pid: PlaceId) -> Option<Vec<PlaceId>> {
+    let n = places.len()
+    let rev: Vec<PlaceId> = []
+    let cur = pid
+    let guard: u64 = 0
+    loop {
+        let idx = blood.Ordinal.index(cur)
+        if idx >= n || guard > n { return .None }
+        guard += 1
+        rev.push(cur)
+        match places[idx].up {
+            .Some(up) => cur = up
+            .None => break
+        }
+    }
+    rev.reverse()
+    if rev.len() == 0 { return .None }
+    for i in 0..rev.len() {
+        let p = places[blood.Ordinal.index(rev[i])]
+        if p.steps.len() != i { return .None }
+    }
+    .Some(move rev)
+}
+
+priv fn narrow_safe_prefix(
+    places: [Place], types: blood.Types, env: blood.Sigs, pid: PlaceId,
+) -> (Vec<NarrowFieldStep>, blood.TyId) {
+    let fallback_ty = places[blood.Ordinal.index(pid)].ty
+    let .Some(chain) = narrow_place_chain_rows(places, pid) else { return ([], fallback_ty) }
+    let steps: Vec<NarrowFieldStep> = []
+    for i in 0..(chain.len() - 1) {
+        let parent = places[blood.Ordinal.index(chain[i])]
+        let child = places[blood.Ordinal.index(chain[i + 1])]
+        let .Field { index } = child.steps[i] else { break }
+        if !narrow_struct_step_safe(types, env, parent.ty) { break }
+        if blood.Ordinal.index(child.ty) >= types.nodes.len() { break }
+        steps.push(NarrowFieldStep { index, ty: child.ty })
+    }
+    let end_ty = places[blood.Ordinal.index(chain[steps.len()])].ty
+    (steps, end_ty)
+}
+
+priv fn narrow_steps_cmp(a: [NarrowFieldStep], b: [NarrowFieldStep]) -> Ordering {
+    if a.len() < b.len() { return .Less }
+    if a.len() > b.len() { return .Greater }
+    for i in 0..a.len() {
+        if a[i].index < b[i].index { return .Less }
+        if a[i].index > b[i].index { return .Greater }
+    }
+    .Equal
+}
+
+priv fn narrow_steps_is_prefix(prefix: [NarrowFieldStep], full: [NarrowFieldStep]) -> bool {
+    if prefix.len() > full.len() { return false }
+    for i in 0..prefix.len() {
+        if prefix[i].index != full[i].index { return false }
+    }
+    true
+}
+
+priv fn narrow_steps_match_place(prefix: [NarrowFieldStep], steps: [Step]) -> bool {
+    if prefix.len() > steps.len() { return false }
+    for i in 0..prefix.len() {
+        let .Field { index } = steps[i] else { return false }
+        if index != prefix[i].index { return false }
+    }
+    true
+}
+
+priv fn inner_first_closure_order(g: Cfg) -> Vec<u64> {
+    let n = g.closures.rows.len()
+    let state: Vec<u8> = Vec.filled(n, 0u8)
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for start in 0..n {
+        if state[start] != 0u8 { continue }
+        let stack: Vec<(u64, u64)> = [(start, 0u64)]
+        state[start] = 1u8
+        while stack.len() > 0 {
+            let last = stack.len() - 1
+            let ci = stack[last].0
+            let oi = stack[last].1
+            let ops = g.closures.rows[ci].body.ops.rows
+            if oi < ops.len() {
+                stack[last].1 = oi + 1
+                if ops[oi] is .Closure { closure, .. } {
+                    let child = blood.Ordinal.index(closure)
+                    if child < n && state[child] == 0u8 {
+                        state[child] = 1u8
+                        stack.push((child, 0u64))
+                    }
+                }
+            } else {
+                let _ = stack.try_pop()
+                state[ci] = 2u8
+                order.push(ci)
+            }
+        }
+    }
+    order
+}
+
+priv fn narrow_count_makers(g: Cfg, ci: blood.ClosureId, expected_caps: u64) -> Option<u64> {
+    let count: u64 = 0
+    for op in g.ops.rows {
+        if op is .Closure { closure, captures, .. } && closure == ci {
+            if captures.len() != expected_caps { return .None }
+            count += 1
+        }
+    }
+    for j in 0..g.closures.rows.len() {
+        for op in g.closures.rows[j].body.ops.rows {
+            if op is .Closure { closure, captures, .. } && closure == ci {
+                if captures.len() != expected_caps { return .None }
+                count += 1
+            }
+        }
+    }
+    .Some(count)
+}
+
+priv fn narrow_find_cap(captures: [blood.LocalId], target: blood.LocalId) -> Option<u64> {
+    for k in 0..captures.len() {
+        if captures[k] == target { return .Some(k) }
+    }
+    .None
+}
+
+priv fn has_duplicate_captures(captures: [blood.LocalId]) -> bool {
+    for a in 0..captures.len() {
+        for b in (a + 1)..captures.len() {
+            if captures[a] == captures[b] { return true }
+        }
+    }
+    false
+}
+
+priv fn narrow_cap_mode(cl: CfgClosure, k: u64) -> blood.Binder {
+    if k < cl.capture_modes.len() { cl.capture_modes[k] } else { .View }
+}
+
+priv fn read_source_sites(body: Cfg) -> Vec<Option<UseId>> {
+    let sites: Vec<Option<UseId>> = Vec.filled(body.temps.rows.len(), .None)
+    for op in body.ops.rows {
+        if op is .Read { dst, site } {
+            let ti = blood.Ordinal.index(dst)
+            if ti < sites.len() { sites[ti] = .Some(site) }
+        }
+    }
+    sites
+}
+
+priv fn intrinsic_arg_place(body: Cfg, read_sites: [Option<UseId>], arg: Arg) -> Option<PlaceId> {
+    let site = match arg {
+        .Site { site } => site
+        .Temp { temp } => {
+            let ti = blood.Ordinal.index(temp)
+            if ti < read_sites.len() { read_sites[ti] ?? return .None } else { return .None }
+        }
+    }
+    let si = blood.Ordinal.index(site)
+    if si < body.uses.rows.len() { .Some(body.uses.rows[si].place) } else { .None }
+}
+
+priv fn narrow_collect_accesses(
+    g: Cfg, env: blood.Sigs, cl: CfgClosure,
+) -> (Vec<bool>, Vec<Vec<NarrowAccess>>) {
+    let ncap = cl.captures.len()
+    let whole = Vec.filled(ncap, false)
+    let accesses: Vec<Vec<NarrowAccess>> = Vec.filled(ncap, Vec.new<NarrowAccess>())
+    let body = cl.body
+    let places = body.places.rows.view_of()
+    for k in 0..ncap {
+        let cap_loc = cl.captures[k]
+        let li = blood.Ordinal.index(cap_loc)
+        if li >= g.locals.rows.len() { whole[k] = true; continue }
+        if !narrow_struct_step_safe(g.types, env, g.locals.rows[li].ty) {
+            whole[k] = true
+            continue
+        }
+        if g.header.publish_local is .Some(pl) && pl.to_u64() == li { whole[k] = true; continue }
+        if body.header.publish_local is .Some(pl) && pl.to_u64() == li { whole[k] = true; continue }
+        if body.header.from.any({ r => r.root is .Callback { index } && index.to_u64() == li }) {
+            whole[k] = true
+            continue
+        }
+        if body.capture_facts.any({ cf => cf.captures.contains(cap_loc) }) {
+            whole[k] = true
+            continue
+        }
+    }
+    let read_sites = read_source_sites(body)
+    for u in body.uses.rows {
+        let pi = blood.Ordinal.index(u.place)
+        if pi >= places.len() { continue }
+        let .Local { local } = places[pi].root else { continue }
+        let .Some(k) = narrow_find_cap(cl.captures.view_of(), local) else { continue }
+        if whole[k] { continue }
+        let (steps, ty) = narrow_safe_prefix(places, g.types, env, u.place)
+        if steps.len() == 0 {
+            whole[k] = true
+        } else {
+            let orig_mut = narrow_cap_mode(cl, k) is .Mut
+            let mode: blood.Binder = if u.how is .Mut || (orig_mut && u.how is .Move) { .Mut } else { .View }
+            accesses[k].push(NarrowAccess { steps, ty, mode })
+        }
+    }
+    for op in body.ops.rows {
+        match op {
+            .Fill { dst, .. } => {
+                let pi = blood.Ordinal.index(dst)
+                if pi < places.len() {
+                    if places[pi].root is .Local { local } {
+                        if narrow_find_cap(cl.captures.view_of(), local) is .Some(k) && !whole[k] {
+                            let (steps, ty) = narrow_safe_prefix(places, g.types, env, dst)
+                            if steps.len() == 0 { whole[k] = true }
+                            else { accesses[k].push(NarrowAccess { steps, ty, mode: .Mut }) }
+                        }
+                    }
+                }
+            }
+            .Bind { local, .. } => {
+                if narrow_find_cap(cl.captures.view_of(), local) is .Some(k) { whole[k] = true }
+            }
+            .Call { callee: .Local { local }, .. } => {
+                if narrow_find_cap(cl.captures.view_of(), blood.Ordinal.of(local.to_u64())) is .Some(k) {
+                    whole[k] = true
+                }
+            }
+            .ScopeEnd { locals } => {
+                for l in locals {
+                    if narrow_find_cap(cl.captures.view_of(), l) is .Some(k) { whole[k] = true }
+                }
+            }
+            .Intrinsic { row, args, .. } => {
+                let spec = blood.intrinsics.row_at(row)
+                for ai in 0..args.len() {
+                    if !blood.intrinsics.writes_elements_at(spec, ai) { continue }
+                    let .Some(pid) = intrinsic_arg_place(body, read_sites.view_of(), args[ai]) else { continue }
+                    let pi = blood.Ordinal.index(pid)
+                    if pi < places.len() && places[pi].root is .Local { local } {
+                        if narrow_find_cap(cl.captures.view_of(), local) is .Some(k) && !whole[k] {
+                            let (steps, ty) = narrow_safe_prefix(places, g.types, env, pid)
+                            if steps.len() == 0 { whole[k] = true }
+                            else { accesses[k].push(NarrowAccess { steps, ty, mode: .Mut }) }
+                        }
+                    }
+                }
+            }
+            .Read | .Make | .Call | .Pure | .Closure | .Assert | .Enter | .Leave | .SpliceMut => ()
+        }
+    }
+    for sc in body.spliced_calls {
+        for a in sc.args {
+            let .Some(pid) = a.place else { continue }
+            let pi = blood.Ordinal.index(pid)
+            if pi < places.len() && places[pi].root is .Local { local } {
+                if narrow_find_cap(cl.captures.view_of(), local) is .Some(k) && !whole[k] {
+                    let (steps, ty) = narrow_safe_prefix(places, g.types, env, pid)
+                    if steps.len() == 0 { whole[k] = true }
+                    else {
+                        let mode: blood.Binder = if a.binder is .Mut { .Mut } else { .View }
+                        accesses[k].push(NarrowAccess { steps, ty, mode })
+                    }
+                }
+            }
+        }
+        for c in sc.captures {
+            let pi = blood.Ordinal.index(c.place)
+            if pi < places.len() && places[pi].root is .Local { local } {
+                if narrow_find_cap(cl.captures.view_of(), local) is .Some(k) && !whole[k] {
+                    let (steps, ty) = narrow_safe_prefix(places, g.types, env, c.place)
+                    if steps.len() == 0 { whole[k] = true }
+                    else { accesses[k].push(NarrowAccess { steps, ty, mode: .Mut }) }
+                }
+            }
+        }
+    }
+    (whole, accesses)
+}
+
+priv fn narrow_merge_accesses(move entries: Vec<NarrowAccess>, orig_mode: blood.Binder) -> Vec<NarrowPiece> {
+    entries.sort_by({ a, b => narrow_steps_cmp(a.steps.view_of(), b.steps.view_of()) })
+    let pieces: Vec<NarrowPiece> = []
+    for e in entries {
+        let eff_mode: blood.Binder = if orig_mode is .View { .View } else { e.mode }
+        let merged = for pi in 0..pieces.len() {
+            if narrow_steps_is_prefix(pieces[pi].steps.view_of(), e.steps.view_of()) {
+                if eff_mode is .Mut { pieces[pi].mode = .Mut }
+                break true
+            }
+        } else { false }
+        if !merged {
+            pieces.push(NarrowPiece {
+                steps: e.steps.clone(),
+                ty: e.ty,
+                mode: eff_mode,
+                new_local: blood.Ordinal.of(0),
+            })
+        }
+    }
+    pieces
+}
+
+priv fn narrow_remap_place(
+    mut body: Cfg,
+    mut ix: PlaceIndex,
+    old_places: [Place],
+    split_locals: [blood.LocalId],
+    split_pieces: [Vec<NarrowPiece>],
+    pid: PlaceId,
+) -> PlaceId fails { blood.Unsupported } {
+    let pi = blood.Ordinal.index(pid)
+    if pi >= old_places.len() { fail cfg_malformed() }
+    let .Local { local } = old_places[pi].root else { return pid }
+    let .Some(si) = narrow_find_cap(split_locals, local) else { return pid }
+    let chain = narrow_place_chain_rows(old_places, pid) ?? fail cfg_malformed()
+    let pieces = split_pieces[si]
+    let p_steps = old_places[pi].steps.view_of()
+    let matched: Option<u64> = .None
+    for mi in 0..pieces.len() {
+        if narrow_steps_match_place(pieces[mi].steps.view_of(), p_steps) {
+            matched = .Some(mi)
+            break
+        }
+    }
+    let .Some(mi) = matched else { fail cfg_malformed() }
+    let piece = pieces[mi]
+    let cur = ix.root(mut body, .Local { local: piece.new_local }, piece.ty)
+    for j in piece.steps.len()..(chain.len() - 1) {
+        let child = old_places[blood.Ordinal.index(chain[j + 1])]
+        cur = ix.step(mut body, cur, child.steps[j], child.ty)
+    }
+    cur
+}
+
+priv fn narrow_rewrite_body(
+    mut body: Cfg,
+    split_locals: [blood.LocalId],
+    split_pieces: [Vec<NarrowPiece>],
+) fails { blood.Unsupported } {
+    let old_places = body.places.rows.clone()
+    let ix = PlaceIndex.of(body)
+    for ui in 0..body.uses.rows.len() {
+        let u = body.uses.rows[ui]
+        let next = narrow_remap_place(mut body, mut ix, old_places.view_of(), split_locals, split_pieces, u.place)?
+        if next != u.place {
+            blood.put(mut body.uses, blood.Ordinal.of(ui), UseSite { place: next, ..u }) ?? fail cfg_malformed()
+        }
+    }
+    for oi in 0..body.ops.rows.len() {
+        if body.ops.rows[oi] is .Fill { dst, src } {
+            let next = narrow_remap_place(mut body, mut ix, old_places.view_of(), split_locals, split_pieces, dst)?
+            if next != dst {
+                blood.put(mut body.ops, blood.Ordinal.of(oi), .Fill { dst: next, src }) ?? fail cfg_malformed()
+            }
+        }
+    }
+    for sci in 0..body.spliced_calls.len() {
+        for ai in 0..body.spliced_calls[sci].args.len() {
+            if body.spliced_calls[sci].args[ai].place is .Some(pid) {
+                let next = narrow_remap_place(mut body, mut ix, old_places.view_of(), split_locals, split_pieces, pid)?
+                if next != pid { body.spliced_calls[sci].args[ai].place = .Some(next) }
+            }
+        }
+        for ci in 0..body.spliced_calls[sci].captures.len() {
+            let pid = body.spliced_calls[sci].captures[ci].place
+            let next = narrow_remap_place(mut body, mut ix, old_places.view_of(), split_locals, split_pieces, pid)?
+            if next != pid { body.spliced_calls[sci].captures[ci].place = next }
+        }
+    }
+}
+
+priv fn replace_capture_use_sites(
+    mut target: Cfg,
+    mut ix: PlaceIndex,
+    old_uid: UseId,
+    pieces: [NarrowPiece],
+    mut out_sites: Vec<UseId>,
+) fails { blood.Unsupported } {
+    let old_u = target.use_site(old_uid)
+    for m in 0..pieces.len() {
+        let cur = old_u.place
+        for fs in pieces[m].steps {
+            cur = ix.step(mut target, cur, .Field { index: fs.index }, fs.ty)
+        }
+        let how: Use = if pieces[m].mode is .Mut { .Mut }
+            else if old_u.how is .Value { .Value }
+            else { .View }
+        let site = UseSite { place: cur, how, op: old_u.op }
+        if m == 0 {
+            blood.put(mut target.uses, old_uid, site) ?? fail cfg_malformed()
+            out_sites.push(old_uid)
+        } else {
+            out_sites.push(blood.push_id(mut target.uses, site))
+        }
+    }
+}
+
+priv fn narrow_rewrite_makers(
+    mut target: Cfg,
+    ci: blood.ClosureId,
+    plans: [Option<Vec<NarrowPiece>>],
+) fails { blood.Unsupported } {
+    let any = for op in target.ops.rows {
+        if op is .Closure { closure, .. } && closure == ci { break true }
+    } else { false }
+    if !any { return }
+    let ix = PlaceIndex.of(target)
+    for oi in 0..target.ops.rows.len() {
+        let .Closure { dst, closure, captures } = target.ops.rows[oi] else { continue }
+        if closure != ci { continue }
+        if captures.len() != plans.len() { fail cfg_malformed() }
+        let next_sites: Vec<UseId> = []
+        for k in 0..captures.len() {
+            match plans[k] {
+                .None => next_sites.push(captures[k])
+                .Some(pieces) => replace_capture_use_sites(mut target, mut ix, captures[k], pieces.view_of(), mut next_sites)?
+            }
+        }
+        blood.put(mut target.ops, blood.Ordinal.of(oi), .Closure { dst, closure, captures: next_sites }) ?? fail cfg_malformed()
+    }
+}
+
+priv fn narrow_has_candidate(g: Cfg, env: blood.Sigs) -> bool {
+    for cl in g.closures.rows {
+        if cl.inline is .Some || cl.captures.len() == 0 { continue }
+        for cap in cl.captures {
+            let li = blood.Ordinal.index(cap)
+            if li < g.locals.rows.len() && narrow_struct_step_safe(g.types, env, g.locals.rows[li].ty) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Narrows lifted closure captures in `g`, settles places/traps, prunes dead closures, and
+/// validates the resulting graph. Returns `true` when at least one capture was narrowed.
+pub fn narrow_closures(mut g: Cfg, env: blood.Sigs) -> bool fails { blood.Unsupported } {
+    if !narrow_closure_captures_unsettled(mut g, env)? { return false }
+    x_settle(mut g, env)
+    g.prune_closures()?
+    g.validate()?
+    true
+}
+
+priv fn narrow_closure_captures_unsettled(mut g: Cfg, env: blood.Sigs) -> bool fails { blood.Unsupported } {
+    if g.closures.rows.len() == 0 || !narrow_has_candidate(g, env) { return false }
+    let order = inner_first_closure_order(g)
+    let any_changed = false
+    for ci_u64 in order {
+        let cid: blood.ClosureId = blood.Ordinal.of(ci_u64)
+        let cl = g.closures.rows[ci_u64]
+        if cl.inline is .Some || cl.captures.len() == 0 { continue }
+        if cl.capture_modes.len() != 0 && cl.capture_modes.len() != cl.captures.len() { continue }
+        if has_duplicate_captures(cl.captures.view_of()) { continue }
+        let .Some(makers) = narrow_count_makers(g, cid, cl.captures.len()) else { continue }
+        if makers == 0 { continue }
+        let (whole, accesses) = narrow_collect_accesses(g, env, cl)
+        let plans: Vec<Option<Vec<NarrowPiece>>> = []
+        let split_locals: Vec<blood.LocalId> = []
+        let split_pieces: Vec<Vec<NarrowPiece>> = []
+        let cl_changed = false
+        for k in 0..cl.captures.len() {
+            if whole[k] || accesses[k].len() == 0 {
+                plans.push(.None)
+                continue
+            }
+            let orig_mode = narrow_cap_mode(cl, k)
+            let pieces = narrow_merge_accesses(accesses[k].clone(), orig_mode)
+            if pieces.len() == 0 {
+                plans.push(.None)
+                continue
+            }
+            let orig_loc = cl.captures[k]
+            let orig_pres = g.locals.rows[blood.Ordinal.index(orig_loc)].pres_local
+            for mi in 0..pieces.len() {
+                pieces[mi].new_local = blood.push_id(mut g.locals, CfgLocal {
+                    ty: pieces[mi].ty,
+                    binder: .View,
+                    role: .User,
+                    pres_local: orig_pres,
+                })
+            }
+            split_locals.push(orig_loc)
+            split_pieces.push(pieces.clone())
+            plans.push(.Some(move pieces))
+            cl_changed = true
+        }
+        if !cl_changed { continue }
+        any_changed = true
+        let updated = g.closures.rows[ci_u64].clone()
+        let next_caps: Vec<blood.LocalId> = []
+        let next_modes: Vec<blood.Binder> = []
+        let any_mut = false
+        for k in 0..updated.captures.len() {
+            match plans[k] {
+                .None => {
+                    next_caps.push(updated.captures[k])
+                    let m = narrow_cap_mode(updated, k)
+                    if m is .Mut { any_mut = true }
+                    next_modes.push(m)
+                }
+                .Some(pieces) => {
+                    for piece in pieces {
+                        next_caps.push(piece.new_local)
+                        if piece.mode is .Mut { any_mut = true }
+                        next_modes.push(piece.mode)
+                    }
+                }
+            }
+        }
+        updated.captures = next_caps
+        updated.capture_modes = if cl.capture_modes.len() == 0 && !any_mut { [] } else { next_modes }
+        updated.body.locals = g.locals.clone()
+        if updated.body.types.nodes.len() < g.types.nodes.len() { updated.body.types = g.types.clone() }
+        narrow_rewrite_body(mut updated.body, split_locals.view_of(), split_pieces.view_of())?
+        let cix = PlaceIndex.of(updated.body)
+        updated.body.intern_siblings(mut cix, env)
+        updated.body.settle_traps()
+        blood.put(mut g.closures, cid, move updated) ?? fail cfg_malformed()
+        narrow_rewrite_makers(mut g, cid, plans.view_of())?
+        for j in 0..g.closures.rows.len() {
+            if j == ci_u64 { continue }
+            let has_maker = for op in g.closures.rows[j].body.ops.rows {
+                if op is .Closure { closure, .. } && closure == cid { break true }
+            } else { false }
+            if !has_maker { continue }
+            let outer = g.closures.rows[j].clone()
+            if outer.body.types.nodes.len() < g.types.nodes.len() { outer.body.types = g.types.clone() }
+            narrow_rewrite_makers(mut outer.body, cid, plans.view_of())?
+            let oix = PlaceIndex.of(outer.body)
+            outer.body.intern_siblings(mut oix, env)
+            blood.put(mut g.closures, blood.Ordinal.of(j), move outer) ?? fail cfg_malformed()
+        }
+    }
+    any_changed
+}

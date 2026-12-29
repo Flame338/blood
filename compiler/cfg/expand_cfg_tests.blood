@@ -5145,18 +5145,27 @@ test "#670: callee closure capturing aliased mut parameters materializes locals 
         let out = expand_cfg(caller, sigs1, blood.zero_hash(), xt_kind(), xt_bodies_slots(callee.clone()))? ?? fail NotFound {}
         assert out.cfg.closures.rows.len() == 1
         let cl = out.cfg.closures.rows[0]
-        assert cl.captures == [pair] && cl.capture_modes == [blood.Binder.Mut]
+        assert cl.captures.len() == 2 && cl.capture_modes == [blood.Binder.Mut, blood.Binder.View]
+        let cap0 = cl.captures[0]
+        let saw_maker_fields = for op in out.cfg.ops.rows {
+            if op is Op.Closure { captures, .. } && captures.len() == 2 {
+                let p0 = out.cfg.place(out.cfg.use_site(captures[0]).place)
+                let p1 = out.cfg.place(out.cfg.use_site(captures[1]).place)
+                if p0.root == (Root.Local { local: pair }) && p0.steps == [Step.Field { index: 0 }]
+                    && p1.root == (Root.Local { local: pair }) && p1.steps == [Step.Field { index: 1 }] { break true }
+            }
+        } else { false }
+        assert saw_maker_fields
         let saw_field_fill = for op in cl.body.ops.rows {
             if op is Op.Fill { dst, .. } {
                 let p = cl.body.place(dst)
-                if p.root == (Root.Local { local: pair }) && p.steps == [Step.Field { index: 0 }] { break true }
+                if p.root == (Root.Local { local: cap0 }) && p.steps.len() == 0 { break true }
             }
         } else { false }
         assert saw_field_fill
         xt_judge_spawn(out.cfg, out.env, move callee)?
     }
 
-    // 3. Caller passes two disjoint fields `mut pair.0` and `mut pair.1` of the same root: deduplicated to one root capture.
     {
         let sigs2 = xt_sigs_mut_with_spawn(true)
         let callee2 = xt_callee_two_mut_in_lifted()?
@@ -5183,7 +5192,16 @@ test "#670: callee closure capturing aliased mut parameters materializes locals 
 
         let out = expand_cfg(caller, sigs2, blood.zero_hash(), xt_kind(), xt_bodies_slots(callee2.clone()))? ?? fail NotFound {}
         assert out.cfg.closures.rows.len() == 1
-        assert out.cfg.closures.rows[0].captures == [pair] && out.cfg.closures.rows[0].capture_modes == [blood.Binder.Mut]
+        assert out.cfg.closures.rows[0].captures.len() == 2 && out.cfg.closures.rows[0].capture_modes == [blood.Binder.Mut, blood.Binder.Mut]
+        let saw_two_fields = for op in out.cfg.ops.rows {
+            if op is Op.Closure { captures, .. } && captures.len() == 2 {
+                let p0 = out.cfg.place(out.cfg.use_site(captures[0]).place)
+                let p1 = out.cfg.place(out.cfg.use_site(captures[1]).place)
+                if p0.root == (Root.Local { local: pair }) && p0.steps == [Step.Field { index: 0 }]
+                    && p1.root == (Root.Local { local: pair }) && p1.steps == [Step.Field { index: 1 }] { break true }
+            }
+        } else { false }
+        assert saw_two_fields
         xt_judge_spawn(out.cfg, out.env, move callee2)?
     }
 

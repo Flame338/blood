@@ -1,0 +1,471 @@
+namespace blood.own
+
+priv const DISJOINT_CAP_PRELUDE: str = """
+pub struct Scratch {
+    pub a: std.Vec<u8>
+    pub b: std.Vec<u64>
+    pub c: std.Vec<u64>
+}
+
+pub struct Outer {
+    pub inner: Scratch
+    pub count: u64
+}
+
+@derive(Copy)
+pub struct Pair {
+    pub a: bool
+    pub b: bool
+}
+
+@derive(Copy)
+pub struct Cid {
+    pub n: u64
+}
+
+pub struct Counter {
+    pub last: Cid
+    pub sum: u64
+}
+
+pub struct WithUnit {
+    pub tag: ()
+    pub out: std.Vec<u64>
+}
+
+pub struct GenPair<A, B> {
+    pub a: A
+    pub b: B
+}
+
+pub linear struct LinScratch {
+    pub a: std.Vec<u8>
+    pub b: std.Vec<u64>
+}
+
+@repr(C, union)
+@derive(Copy)
+pub struct Word {
+    pub a: u64
+    pub b: u64
+}
+
+pub fn vec_len<T>(v: std.Vec<T>) -> u64 {
+    std.buf_len<T>(v.items)
+}
+
+pub fn vec_view<T>(v: std.Vec<T>) -> [T] from { v } {
+    std.buf.slice<T>(v.items, 0u64, std.buf_len<T>(v.items))
+}
+
+pub fn feed(mut buf: std.Vec<u8>, visit: ([u8]) -> ()) {
+    std.Vec.push<u8>(mut buf, 65u8)
+    let sl: [u8] = vec_view<u8>(buf)
+    visit(sl)
+}
+
+pub fn feed_u64(mut buf: std.Vec<u64>, visit: ([u64]) -> ()) {
+    std.Vec.push<u64>(mut buf, 1u64)
+    let sl: [u64] = vec_view<u64>(buf)
+    visit(sl)
+}
+
+pub fn scan(slice: [u8], visit: (u64) -> ()) {
+    visit(slice.len)
+}
+
+pub fn each(f: () -> ()) {
+    f()
+}
+
+pub fn both(f: () -> (), g: () -> ()) {
+    f()
+    g()
+}
+
+pub fn set_bool(mut flag: bool, f: () -> ()) {
+    flag = true
+    f()
+}
+
+pub fn set_u64(mut slot: u64, f: () -> ()) {
+    slot = 1u64
+    f()
+}
+
+pub fn reset_scratch(mut s: Scratch) {
+    std.Vec.push<u8>(mut s.a, 1u8)
+    std.Vec.push<u64>(mut s.b, 2u64)
+}
+
+pub fn inspect_scratch(s: Scratch) -> u64 {
+    std.buf_len<u8>(s.a.items) + std.buf_len<u64>(s.b.items)
+}
+
+pub fn reset_outer(mut o: Outer) {
+    o.count = 0u64
+    reset_scratch(mut o.inner)
+}
+
+pub fn take_bytes(move v: std.Vec<u8>) -> u64 {
+    std.buf_len<u8>(v.items)
+}
+
+pub fn take_scratch(move s: Scratch) -> u64 {
+    std.buf_len<u8>(s.a.items)
+}
+
+pub fn drop_lin(move s: LinScratch) -> u64 {
+    let LinScratch { a, b } = move s
+    std.buf_len<u8>(a.items) + std.buf_len<u64>(b.items)
+}
+"""
+
+priv fn disjoint_cap_probe(
+    src: str,
+    want: str,
+) -> ProbeBody fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let full = "${STRICT_STD}${P0_STD}namespace p\n${DISJOINT_CAP_PRELUDE}${src}"
+    compile_probe_expanded(full, want)?
+}
+
+priv fn disjoint_cap_verdict(
+    src: str,
+    want: str,
+) -> str fails { std.Malformed, NotFound, blood.Rejected } {
+    try {
+        disjoint_cap_probe(src, want)?.verdict
+    } catch {
+        blood.Unsupported { feature, .. } => "probe_unsupported:${blood.feature_name(feature)}"
+        _ => ?
+    }
+}
+
+priv fn disjoint_cap_gate(
+    src: str,
+    want: str,
+) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, blood.cfg.WriteGap } {
+    let pb = disjoint_cap_probe(src, want)?
+    if pb.cfg.blocks.rows.len() == 0 { return "probe:${pb.verdict}" }
+    try {
+        let _ = gate_run_body(move pb)?
+        "ok"
+    } catch {
+        blood.Rejected { diags } => {
+            if diags.len() > 0 { "own:${blood.Name.name(diags[0].code)}" } else { "own:unknown" }
+        }
+        compiler.InvalidBir => "bir"
+        blood.prove.OwnInvalid { rule, .. } => "verify:${blood.Name.name(rule)}"
+        _ => ?
+    }
+}
+
+priv fn disjoint_cap_sig(
+    src: str,
+    want: str,
+) -> blood.FactsSig fails {
+    std.Malformed, NotFound, blood.Rejected, blood.Unsupported, SccRejected, SccGap
+} {
+    let pb = disjoint_cap_probe(src, want)?
+    let solved = solve_scc_sigs([SccMemberInput {
+        cfg: pb.cfg,
+        env: pb.env,
+        base_callees: pb.callees,
+        slot_to_member: [],
+        self_row: .None,
+    }])?
+    solved[0].facts.sig.clone()
+}
+
+test "disjoint struct fields across mut arg and closure pass access and BIR verification" {
+    let src = """
+pub fn disjoint_mut_and_closure(mut s: Scratch) {
+    feed(mut s.a) { chunk =>
+        std.Vec.push<u64>(mut s.b, chunk.len)
+    }
+}
+
+pub fn disjoint_view_and_closure(mut s: Scratch) {
+    let view: [u8] = vec_view<u8>(s.a)
+    scan(view) { n =>
+        std.Vec.push<u64>(mut s.b, n)
+    }
+}
+
+pub fn disjoint_non_inline_bool_pair(mut p: Pair) {
+    set_bool(mut p.a) {
+        p.b = true
+    }
+}
+
+pub fn disjoint_mixed_read_and_write(mut s: Scratch) {
+    let view: [u8] = vec_view<u8>(s.a)
+    scan(view) { n =>
+        let k = vec_len<u8>(s.a)
+        std.Vec.push<u64>(mut s.b, n + k)
+    }
+}
+
+pub fn disjoint_third_field_mut(mut s: Scratch) {
+    feed_u64(mut s.c) { chunk =>
+        let k = vec_len<u8>(s.a)
+        std.Vec.push<u64>(mut s.b, chunk.len + k)
+    }
+}
+"""
+    assert disjoint_cap_verdict(src, ".disjoint_mut_and_closure")? == "accepted"
+    assert disjoint_cap_gate(src, ".disjoint_mut_and_closure")? == "ok"
+    assert disjoint_cap_verdict(src, ".disjoint_view_and_closure")? == "accepted"
+    assert disjoint_cap_gate(src, ".disjoint_view_and_closure")? == "ok"
+    assert disjoint_cap_verdict(src, ".disjoint_non_inline_bool_pair")? == "accepted"
+    assert disjoint_cap_gate(src, ".disjoint_non_inline_bool_pair")? == "ok"
+    assert disjoint_cap_verdict(src, ".disjoint_mixed_read_and_write")? == "accepted"
+    assert disjoint_cap_gate(src, ".disjoint_mixed_read_and_write")? == "ok"
+    assert disjoint_cap_verdict(src, ".disjoint_third_field_mut")? == "accepted"
+    assert disjoint_cap_gate(src, ".disjoint_third_field_mut")? == "ok"
+}
+
+test "nested structs, nested closures, tuples, two closures, unit fields, generics, and linear structs pass" {
+    let src = """
+pub fn nested_struct_disjoint(mut o: Outer) {
+    feed(mut o.inner.a) { chunk =>
+        std.Vec.push<u64>(mut o.inner.b, chunk.len)
+    }
+}
+
+pub fn nested_closure_disjoint(mut s: Scratch) {
+    feed(mut s.a) { chunk =>
+        each() {
+            std.Vec.push<u64>(mut s.b, chunk.len)
+        }
+    }
+}
+
+pub fn two_closures_disjoint(mut s: Scratch) {
+    both({ => std.Vec.push<u8>(mut s.a, 1u8) }, { => std.Vec.push<u64>(mut s.b, 2u64) })
+}
+
+pub fn tuple_disjoint(mut pair: (std.Vec<u8>, std.Vec<u64>)) {
+    feed(mut pair.0) { chunk =>
+        std.Vec.push<u64>(mut pair.1, chunk.len)
+    }
+}
+
+pub fn partial_move_then_disjoint_closure(move s: Scratch) -> u64 {
+    let n = take_bytes(move s.a)
+    each() {
+        std.Vec.push<u64>(mut s.b, n)
+    }
+    std.buf_len<u64>(s.b.items)
+}
+
+pub fn unit_field_closure(mut w: WithUnit) {
+    each() {
+        let _ = w.tag
+    }
+    std.Vec.push<u64>(mut w.out, 1u64)
+}
+
+pub fn generic_pair_disjoint(mut p: GenPair<std.Vec<u8>, std.Vec<u64>>) {
+    feed(mut p.a) { chunk =>
+        std.Vec.push<u64>(mut p.b, chunk.len)
+    }
+}
+
+pub fn linear_struct_disjoint(move s: LinScratch) -> u64 {
+    feed(mut s.a) { chunk =>
+        std.Vec.push<u64>(mut s.b, chunk.len)
+    }
+    drop_lin(move s)
+}
+"""
+    assert disjoint_cap_verdict(src, ".nested_struct_disjoint")? == "accepted"
+    assert disjoint_cap_gate(src, ".nested_struct_disjoint")? == "ok"
+    assert disjoint_cap_verdict(src, ".nested_closure_disjoint")? == "accepted"
+    assert disjoint_cap_gate(src, ".nested_closure_disjoint")? == "ok"
+    assert disjoint_cap_verdict(src, ".two_closures_disjoint")? == "accepted"
+    assert disjoint_cap_gate(src, ".two_closures_disjoint")? == "ok"
+    assert disjoint_cap_verdict(src, ".tuple_disjoint")? == "accepted"
+    assert disjoint_cap_gate(src, ".tuple_disjoint")? == "ok"
+    assert disjoint_cap_verdict(src, ".partial_move_then_disjoint_closure")? == "accepted"
+    assert disjoint_cap_gate(src, ".partial_move_then_disjoint_closure")? == "ok"
+    assert disjoint_cap_verdict(src, ".unit_field_closure")? == "accepted"
+    assert disjoint_cap_gate(src, ".unit_field_closure")? == "ok"
+    assert disjoint_cap_verdict(src, ".generic_pair_disjoint")? == "accepted"
+    assert disjoint_cap_gate(src, ".generic_pair_disjoint")? == "ok"
+    assert disjoint_cap_verdict(src, ".linear_struct_disjoint")? == "accepted"
+    assert disjoint_cap_gate(src, ".linear_struct_disjoint")? == "ok"
+}
+
+test "callee writing one struct field inside a closure summarizes only that field (#7243)" {
+    let src = """
+pub fn counter_in_closure(mut c: Counter, id: Cid) {
+    each() {
+        c.sum = c.sum + id.n
+    }
+}
+
+pub fn counter_clobber_in_closure(mut c: Counter, id: Cid) {
+    each() {
+        c.last = Cid { n: 9u64 }
+        c.sum = c.sum + id.n
+    }
+}
+
+pub fn ok_caller() -> u64 {
+    let c = Counter { last: Cid { n: 1u64 }, sum: 0u64 }
+    counter_in_closure(mut c, c.last)
+    c.sum
+}
+
+pub fn bad_caller() -> u64 {
+    let c = Counter { last: Cid { n: 1u64 }, sum: 0u64 }
+    counter_clobber_in_closure(mut c, c.last)
+    c.sum
+}
+"""
+    let sig = disjoint_cap_sig(src, ".counter_in_closure")?
+    assert sig.changes.len() == 2
+    assert sig.changes[0] == [blood.ParamPath { input: 0u32, steps: [blood.PathStep.Field { index: 1u32 }] }]
+    assert disjoint_cap_verdict(src, ".ok_caller")? == "accepted"
+    assert disjoint_cap_gate(src, ".ok_caller")? == "ok"
+    assert disjoint_cap_verdict(src, ".bad_caller")? == "aliased_call_arguments"
+}
+
+test "overlapping fields, whole-struct borrows, read-only captures, moves, and unions stay refused" {
+    let src = """
+pub fn same_field_mut_and_closure_write(mut s: Scratch) {
+    feed(mut s.a) { _ =>
+        std.Vec.push<u8>(mut s.a, 1u8)
+    }
+}
+
+pub fn same_field_mut_and_closure_read(mut s: Scratch) {
+    feed(mut s.a) { _ =>
+        let _ = std.buf_len<u8>(s.a.items)
+    }
+}
+
+pub fn mut_field_and_whole_struct_mut(mut s: Scratch) {
+    feed(mut s.a) { _ =>
+        reset_scratch(mut s)
+    }
+}
+
+pub fn mut_field_and_whole_struct_read(mut s: Scratch) {
+    feed(mut s.a) { _ =>
+        let _ = inspect_scratch(s)
+    }
+}
+
+pub fn same_field_view_and_closure_write(mut s: Scratch) {
+    let view: [u8] = vec_view<u8>(s.a)
+    scan(view) { _ =>
+        std.Vec.push<u8>(mut s.a, 1u8)
+    }
+}
+
+pub fn view_field_and_whole_struct_mut(mut s: Scratch) {
+    let view: [u8] = vec_view<u8>(s.a)
+    scan(view) { _ =>
+        reset_scratch(mut s)
+    }
+}
+
+pub fn nested_same_field(mut o: Outer) {
+    feed(mut o.inner.a) { _ =>
+        std.Vec.push<u8>(mut o.inner.a, 1u8)
+    }
+}
+
+pub fn nested_parent_overlap(mut o: Outer) {
+    feed(mut o.inner.a) { _ =>
+        reset_scratch(mut o.inner)
+    }
+}
+
+pub fn nested_root_overlap(mut o: Outer) {
+    feed(mut o.inner.a) { _ =>
+        reset_outer(mut o)
+    }
+}
+
+pub fn nested_closure_same_field(mut s: Scratch) {
+    feed(mut s.a) { _ =>
+        each() {
+            std.Vec.push<u8>(mut s.a, 1u8)
+        }
+    }
+}
+
+pub fn two_closures_same_field(mut s: Scratch) {
+    both({ => std.Vec.push<u8>(mut s.a, 1u8) }, { => std.Vec.push<u8>(mut s.a, 2u8) })
+}
+
+pub fn two_closures_whole_overlap(mut s: Scratch) {
+    both({ => std.Vec.push<u8>(mut s.a, 1u8) }, { => reset_scratch(mut s) })
+}
+
+pub fn tuple_same_field(mut pair: (std.Vec<u8>, std.Vec<u64>)) {
+    feed(mut pair.0) { _ =>
+        std.Vec.push<u8>(mut pair.0, 1u8)
+    }
+}
+
+pub fn readonly_param_field_mut(s: Scratch) {
+    each() {
+        std.Vec.push<u64>(mut s.b, 1u64)
+    }
+}
+
+pub fn moved_whole_then_field_closure(move s: Scratch) -> u64 {
+    let n = take_scratch(move s)
+    each() {
+        std.Vec.push<u64>(mut s.b, n)
+    }
+    n
+}
+
+pub fn moved_field_then_same_field_closure(move s: Scratch) -> u64 {
+    let n = take_bytes(move s.a)
+    each() {
+        std.Vec.push<u8>(mut s.a, 1u8)
+    }
+    n
+}
+
+pub fn union_fields_still_alias() {
+    let u = Word { a: 0u64 }
+    set_u64(mut u.a) {
+        u.b = 1u64
+    }
+}
+"""
+    assert disjoint_cap_verdict(src, ".same_field_mut_and_closure_write")? == "call_aliases"
+    assert disjoint_cap_verdict(src, ".same_field_mut_and_closure_read")? == "call_aliases"
+    assert disjoint_cap_verdict(src, ".mut_field_and_whole_struct_mut")? == "call_aliases"
+    assert disjoint_cap_verdict(src, ".mut_field_and_whole_struct_read")? == "call_aliases"
+    assert disjoint_cap_verdict(src, ".same_field_view_and_closure_write")? == "live_view"
+    assert disjoint_cap_verdict(src, ".view_field_and_whole_struct_mut")? == "live_view"
+    assert disjoint_cap_verdict(src, ".nested_same_field")? == "call_aliases"
+    assert disjoint_cap_verdict(src, ".nested_parent_overlap")? == "call_aliases"
+    assert disjoint_cap_verdict(src, ".nested_root_overlap")? == "call_aliases"
+    assert disjoint_cap_verdict(src, ".nested_closure_same_field")? == "call_aliases"
+    assert disjoint_cap_verdict(src, ".two_closures_same_field")? == "call_aliases"
+    assert disjoint_cap_verdict(src, ".two_closures_whole_overlap")? == "call_aliases"
+    assert disjoint_cap_verdict(src, ".tuple_same_field")? == "call_aliases"
+    assert disjoint_cap_verdict(src, ".readonly_param_field_mut")? == "check:cannot_mutate_immutable_borrow"
+    assert disjoint_cap_verdict(src, ".moved_whole_then_field_closure")? == "use_after_move"
+    assert disjoint_cap_verdict(src, ".moved_field_then_same_field_closure")? == "use_after_move"
+    let union_pb = disjoint_cap_probe(src, ".union_fields_still_alias")?
+    assert union_pb.verdict == "live_view" || union_pb.verdict == "call_aliases"
+    assert union_pb.cfg.closures.rows.len() == 1
+    assert union_pb.cfg.closures.rows[0].captures.len() == 1
+    let union_maker_steps: u64 = for op in union_pb.cfg.ops.rows {
+        if op is blood.cfg.Op.Closure { captures, .. } && captures.len() == 1 {
+            let pid = union_pb.cfg.use_site(captures[0]).place
+            break union_pb.cfg.places.rows[blood.Ordinal.index(pid)].steps.len()
+        }
+    } else { 99u64 }
+    assert union_maker_steps == 0
+}

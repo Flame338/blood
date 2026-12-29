@@ -175,7 +175,15 @@ pub fn expand_cfg(caller: Cfg, env: blood.Sigs, own_def: blood.Hash, kind: blood
         for i: u64 in 0..caller.closures.rows.len() {
             if caller.closures.rows[i].inline is Option.Some { has_inline = true; break }
         }
-        if !has_inline { return Option.None }
+        if !has_inline {
+            if !narrow_has_candidate(caller, env) { return Option.None }
+            let g = caller.clone()
+            let narrowed = try { narrow_closures(mut g, env)? } catch {
+                blood.Unsupported { feature, site } => fail ExpandCfgStop.Gap { feature, site }
+            }
+            if !narrowed { return Option.None }
+            return Option.Some { value: ExpandedCfg { cfg: g, env: env.clone(), closing: [] } }
+        }
     }
     let x = XOut {
         env: env.clone(), kind: kind.clone(), bodies, types: caller.types.clone(), locals: caller.locals.clone(),
@@ -235,7 +243,15 @@ pub fn expand_cfg(caller: Cfg, env: blood.Sigs, own_def: blood.Hash, kind: blood
     // Nested capturing closures inside lifted closures (including those exposed by splicing) are
     // tracked and checked across `Op.Closure` by `blood.own`; unexpanded inline blocks that mutate
     // outer locals are already rejected by `x_inline_changes_outer` above.
-    if x.spliced.len() == 0 && !blocks { return Option.None }
+    if x.spliced.len() == 0 && !blocks {
+        g.header.hash = x_fold(caller.header.hash, x.spliced)
+        let narrowed = try { narrow_closures(mut g, x.env)? } catch {
+            blood.Unsupported { feature, site } => fail ExpandCfgStop.Gap { feature, site }
+        }
+        if !narrowed { return Option.None }
+        let closing = [x.env.slot[i] for i: u64 in env.slot.len()..x.env.slot.len()]
+        return Option.Some { value: ExpandedCfg { cfg: g, env: x.env, closing } }
+    }
     x_rebase_facts(x.capture_facts, mut g.spliced_calls, 0, mut g.capture_facts)?
     for i in 0..g.closures.rows.len() {
         let cl = g.closures.rows[i].clone()
@@ -249,6 +265,9 @@ pub fn expand_cfg(caller: Cfg, env: blood.Sigs, own_def: blood.Hash, kind: blood
     }
     peel_op_self_views(mut g, x.env)
     lower_array_eq_calls(mut g, x.env)
+    let _ = try { narrow_closure_captures_unsettled(mut g, x.env)? } catch {
+        blood.Unsupported { feature, site } => fail ExpandCfgStop.Gap { feature, site }
+    }
     x_settle(mut g, x.env)
     try { g.prune_closures()? } catch { blood.Unsupported { feature, site } => fail ExpandCfgStop.Gap { feature, site } }
     g.header.hash = x_fold(caller.header.hash, x.spliced)
