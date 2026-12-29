@@ -469,3 +469,125 @@ pub fn union_fields_still_alias() {
     } else { 99u64 }
     assert union_maker_steps == 0
 }
+
+test "inline block with inner lifted closure, prefix-read plus child-write, arrays, views, and interior_mut" {
+    let src = """
+namespace std.im_probe
+@interior_mut
+pub struct CellPair {
+    pub a: u64
+    pub b: u64
+}
+namespace p
+
+@derive(Copy)
+pub struct Quad {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+    pub d: u64
+}
+
+pub struct ArrWrap {
+    pub arr: [u64; 4]
+    pub extra: std.Vec<u64>
+}
+
+@inline
+pub fn inline_with(mut slot: u64, f: |u64| -> ()) {
+    slot += 1u64
+    f(slot)
+}
+
+pub fn run_view(f: () -> [u8] from { f }) -> [u8] from { f } {
+    f()
+}
+
+pub fn inline_plus_lifted_disjoint(mut q: Quad) {
+    inline_with(mut q.a) { n =>
+        set_u64(mut q.b) {
+            q.c = n + q.d
+        }
+    }
+}
+
+pub fn inline_plus_lifted_overlap(mut q: Quad) {
+    inline_with(mut q.a) { n =>
+        set_u64(mut q.b) {
+            q.a = n
+        }
+    }
+}
+
+pub fn prefix_read_then_child_write_overlap(mut o: Outer) -> u64 {
+    let v: [u8] = vec_view<u8>(o.inner.a)
+    each() {
+        let _ = inspect_scratch(o.inner)
+        std.Vec.push<u64>(mut o.inner.b, 1u64)
+    }
+    v.len
+}
+
+pub fn child_write_then_prefix_read_overlap(mut o: Outer) -> u64 {
+    let v: [u8] = vec_view<u8>(o.inner.a)
+    each() {
+        std.Vec.push<u64>(mut o.inner.b, 1u64)
+        let _ = inspect_scratch(o.inner)
+    }
+    v.len
+}
+
+pub fn array_elements_overlap(mut w: ArrWrap) {
+    set_u64(mut w.arr[0]) {
+        w.arr[1] = 2u64
+    }
+}
+
+pub fn array_disjoint_from_sibling(mut w: ArrWrap) {
+    set_u64(mut w.arr[0]) {
+        std.Vec.push<u64>(mut w.extra, 7u64)
+    }
+}
+
+pub fn view_return_mut_same_field(mut s: Scratch) -> u64 {
+    let v: [u8] = run_view({ => vec_view<u8>(s.a) })
+    std.Vec.push<u8>(mut s.a, 1u8)
+    v.len
+}
+
+pub fn view_return_mut_sibling_field(mut s: Scratch) -> u64 {
+    let v: [u8] = run_view({ => vec_view<u8>(s.a) })
+    std.Vec.push<u64>(mut s.b, 1u64)
+    v.len
+}
+
+pub fn interior_mut_stays_whole(mut c: std.im_probe.CellPair) {
+    set_u64(mut c.a) {
+        c.b = 1u64
+    }
+}
+"""
+    assert disjoint_cap_verdict(src, ".inline_plus_lifted_disjoint")? == "accepted"
+    assert disjoint_cap_gate(src, ".inline_plus_lifted_disjoint")? == "ok"
+    assert disjoint_cap_verdict(src, ".inline_plus_lifted_overlap")? == "call_aliases"
+    assert disjoint_cap_verdict(src, ".prefix_read_then_child_write_overlap")? == "live_view"
+    assert disjoint_cap_verdict(src, ".child_write_then_prefix_read_overlap")? == "live_view"
+    let arr_bad = disjoint_cap_verdict(src, ".array_elements_overlap")?
+    assert arr_bad == "live_view" || arr_bad == "call_aliases"
+    assert disjoint_cap_verdict(src, ".array_disjoint_from_sibling")? == "accepted"
+    assert disjoint_cap_gate(src, ".array_disjoint_from_sibling")? == "ok"
+    assert disjoint_cap_verdict(src, ".view_return_mut_same_field")? == "live_view"
+    assert disjoint_cap_verdict(src, ".view_return_mut_sibling_field")? == "accepted"
+    assert disjoint_cap_gate(src, ".view_return_mut_sibling_field")? == "ok"
+    let im_pb = disjoint_cap_probe(src, ".interior_mut_stays_whole")?
+    assert im_pb.verdict == "call_aliases" || im_pb.verdict == "live_view"
+    assert im_pb.cfg.closures.rows.len() == 1
+    assert im_pb.cfg.closures.rows[0].captures.len() == 1
+    let im_maker_steps: u64 = for op in im_pb.cfg.ops.rows {
+        if op is blood.cfg.Op.Closure { captures, .. } && captures.len() == 1 {
+            let pid = im_pb.cfg.use_site(captures[0]).place
+            break im_pb.cfg.places.rows[blood.Ordinal.index(pid)].steps.len()
+        }
+    } else { 99u64 }
+    assert im_maker_steps == 0
+}

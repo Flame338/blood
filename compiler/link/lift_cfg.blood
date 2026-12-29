@@ -400,6 +400,7 @@ priv fn lift_cfg_body(
         let inner = enclosing.closures.rows[blood.Ordinal.index(order[k])]
         lift_plain(inner)?
         for p in inner.params { lift_add_local(inner.body, p, mut map, mut locals)? }
+        for cap in inner.captures { lift_admit_named(inner.body, cap, mut map, mut locals)? }
         lift_reach(inner.body, enclosing.closures, mut order, mut ids)?
         lift_admit_body(inner.body, mut map, mut locals, mut uses_self)?
         k += 1

@@ -566,6 +566,11 @@ priv fn x_capture_facts(x: XOut, ci: u64) -> blood.cfg.CfgClosure fails { Expand
         snapshot.types = inner.body.types.clone()
         blood.put(mut snapshot.closures, blood.Ordinal.of<blood.ClosureId>(i), move inner) ?? fail x_bad()
     }
+    if snapshot.closures.rows.len() != 0 {
+        let _ = try { narrow_closures(mut snapshot, x.env)? } catch {
+            blood.Unsupported { feature, site } => fail ExpandCfgStop.Gap { feature, site }
+        }
+    }
     blood.cfg.CfgClosure {
         params: cl.params.clone(), captures: cl.captures.clone(), capture_modes: cl.capture_modes.clone(),
         ret: cl.ret, body: snapshot, inline: Option.None,

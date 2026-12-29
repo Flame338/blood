@@ -1194,3 +1194,49 @@ test "lift_cfg rewrites SelfRef to a plain Fn parent slot and fails closed other
         assert refused
     }
 }
+
+test "lift cfg admits read-only synthetic capture locals owned by nested closures" {
+    let types = lift_types()
+    types.nodes.push(blood.TyNode.Closure {
+        params: [blood.SigParam { binder: blood.Binder.View, ty: blood.Ordinal.of(0) }],
+        ret: blood.Ordinal.of(1),
+        forwards_fails: false,
+    })
+    let env = blood.Sigs { defs: [], sigs: [], edges: [], slot: [] }
+    let b = lift_builder(types, 2, 91)
+    let outer_src = lift_local(mut b, true)
+    let inner_synth = lift_local(mut b, false)
+
+    let c0 = b.detached(blood.Ordinal.of(1), 1)
+    let outer_p = lift_local(mut c0, false)
+    let c1 = c0.detached(blood.Ordinal.of(0), 1)
+    let inner_p = lift_local(mut c1, false)
+    lift_return_local(mut c1, inner_synth)?
+    let f1 = blood.check.ClosureFrame {
+        boundary: c0.g.locals.rows.len(),
+        params: [inner_p],
+        captures: [inner_synth],
+        modes: [blood.Binder.View],
+    }
+    let t1 = c0.closure(f1, c1.finish(blood.Sigs.empty())?, blood.Ordinal.of(1))?
+    c0.return_value(t1)?
+    let f0 = blood.check.ClosureFrame {
+        boundary: b.g.locals.rows.len(),
+        params: [outer_p],
+        captures: [outer_src],
+        modes: [blood.Binder.View],
+    }
+    let t0 = b.closure(f0, c0.finish(blood.Sigs.empty())?, blood.Ordinal.of(2))?
+    b.return_value(t0)?
+    let g = b.finish(blood.Sigs.empty())?
+    let parent_h = g.header.hash
+
+    let lifted_outer = lift_cfg(parent_h, g, env, 1u32)?
+    lifted_outer.cfg.validate()?
+    assert lifted_outer.cfg.closures.rows.len() == 1
+    assert lifted_outer.cfg.closures.rows[0].captures.len() == 1
+
+    let lifted_inner = lift_cfg(lifted_outer.target, lifted_outer.cfg, env, 0u32)?
+    lifted_inner.cfg.validate()?
+    assert lifted_inner.cfg.header.param_count == 2u32
+}
