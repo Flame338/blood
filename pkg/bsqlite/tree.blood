@@ -35,7 +35,11 @@ priv struct Walk {
 priv enum ChangeKind { Add, Remove, Replace }
 @derive(Copy)
 priv enum Change {
-    Add(Key, [u8]), Remove(Key), Replace(Key, [u8]),
+    Add(Key, [u8]),
+    AddOverflow(view WriteRow),
+    Remove(Key),
+    Replace(Key, [u8]),
+    ReplaceOverflow(view WriteRow),
 }
 priv struct Encoded {
     priv bytes: std.bytes.Bytes, priv offsets: Vec<u32>, priv ops: Vec<Op>,
@@ -269,8 +273,7 @@ priv fn serial_header_len(serials: u64) -> u64 {
 }
 
 @inline
-priv fn tr_emit_record(vals: [OwnedVal], id: i64, slots: [Field], codes: [u64], serials: u64, body: u64, mut out: std.bytes.Bytes) {
-    let h = serial_header_len(serials)
+priv fn tr_emit_record(vals: [OwnedVal], id: i64, slots: [Field], codes: [u64], h: u64, body: u64, mut out: std.bytes.Bytes) {
     out.reserve(h + body)
     put_varint(mut out, h)
     for i in 0..codes.len { put_varint(mut out, codes[i]) }
@@ -297,13 +300,20 @@ priv fn record_codes(vals: [OwnedVal], id: i64, slots: [Field], mut codes: [u64]
     (serials, body)
 }
 
+/// Return the canonical record header length when `header + body <= limit`.
+@inline(always)
+priv fn record_header_within(serials: u64, body: u64, limit: u64) -> Option<u64> {
+    if serials >= limit || body >= limit - serials || serials > std.u64.MAX - 9 { return .None }
+    let h = serial_header_len(serials)
+    if h > limit || body > limit - h { return .None }
+    .Some(h)
+}
+
 @inline
 priv fn emit_record_within(vals: [OwnedVal], id: i64, slots: [Field], codes: [u64],
                            serials: u64, body: u64, limit: u64, mut out: std.bytes.Bytes) -> bool {
-    if serials >= limit || body >= limit - serials || serials > std.u64.MAX - 9 { return false }
-    let h = serial_header_len(serials)
-    if h > limit || body > limit - h { return false }
-    tr_emit_record(vals, id, slots, codes, serials, body, mut out)
+    let .Some(h) = record_header_within(serials, body, limit) else { return false }
+    tr_emit_record(vals, id, slots, codes, h, body, mut out)
     true
 }
 

@@ -53,8 +53,7 @@ priv fn tr_stage(mut p: Pager, spec: TreeSpec, kind: NodeKind, rowid: Option<i64
     .Some(chain)
 }
 
-@derive(Copy, Eq)
-priv enum RowidWrite { Add, Replace }
+priv const OVERFLOW_SCRATCH_BYTES: u64 = 4096
 
 priv fn write_overflow_piece(mut p: Pager, spec: TreeSpec, mut local_rem: u64,
                              mut cell: std.bytes.Bytes, mut sink: ChainSink,
@@ -72,6 +71,14 @@ priv fn write_overflow_piece(mut p: Pager, spec: TreeSpec, mut local_rem: u64,
     }
 }
 
+priv fn flush_overflow_scratch(mut p: Pager, spec: TreeSpec, mut local_rem: u64,
+                               mut cell: std.bytes.Bytes, mut sink: ChainSink,
+                               mut scratch: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if scratch.len() == 0 { return }
+    write_overflow_piece(mut p, spec, mut local_rem, mut cell, mut sink, scratch.view_of())?
+    scratch.clear()
+}
+
 priv fn stream_rowid_overflow(mut p: Pager, spec: TreeSpec, row: WriteRow,
                               slots: [Field], codes: [u64], h: u64, local: u64,
                               mut out: std.bytes.Bytes, mut sink: ChainSink) needs { std.sys.Fs } fails { Error } {
@@ -79,11 +86,11 @@ priv fn stream_rowid_overflow(mut p: Pager, spec: TreeSpec, row: WriteRow,
     put_varint(mut scratch, h)
     for i in 0..codes.len { put_varint(mut scratch, codes[i]) }
     let local_rem = local
-    // Coalesce header and adjacent scalar bodies so wide rows avoid one page patch per column.
+    // Coalesce header, scalars, and small text/blob bodies up to OVERFLOW_SCRATCH_BYTES
+    // so wide rows avoid one page patch per column; stream larger bodies directly.
     for i in 0..codes.len {
-        if scratch.len() >= 4096u64 {
-            write_overflow_piece(mut p, spec, mut local_rem, mut out, mut sink, scratch.view_of())?
-            scratch.clear()
+        if scratch.len() >= OVERFLOW_SCRATCH_BYTES {
+            flush_overflow_scratch(mut p, spec, mut local_rem, mut out, mut sink, mut scratch)?
         }
         let f: Field = if slots.len == 0 { .Column(ColumnId { raw: i.to_u32() }) } else { slots[i] }
         match f {
@@ -92,21 +99,23 @@ priv fn stream_rowid_overflow(mut p: Pager, spec: TreeSpec, row: WriteRow,
             .Column(c) => match row.vals[c.raw] {
                 .Null => ()
                 .Text(b) | .Blob(b) => {
-                    if b.len() != 0 {
-                        if scratch.len() != 0 {
-                            write_overflow_piece(mut p, spec, mut local_rem, mut out, mut sink, scratch.view_of())?
-                            scratch.clear()
+                    let bytes = b.view_of()
+                    if bytes.len <= OVERFLOW_SCRATCH_BYTES - scratch.len() {
+                        scratch.push_bytes(bytes)
+                    } else {
+                        flush_overflow_scratch(mut p, spec, mut local_rem, mut out, mut sink, mut scratch)?
+                        if bytes.len < OVERFLOW_SCRATCH_BYTES {
+                            scratch.push_bytes(bytes)
+                        } else {
+                            write_overflow_piece(mut p, spec, mut local_rem, mut out, mut sink, bytes)?
                         }
-                        write_overflow_piece(mut p, spec, mut local_rem, mut out, mut sink, b.view_of())?
                     }
                 }
                 .Int(_) | .Real(_) => tr_put_body_as(row.vals[c.raw], codes[i], mut scratch)
             }
         }
     }
-    if scratch.len() != 0 {
-        write_overflow_piece(mut p, spec, mut local_rem, mut out, mut sink, scratch.view_of())?
-    }
+    flush_overflow_scratch(mut p, spec, mut local_rem, mut out, mut sink, mut scratch)?
     if local_rem != 0 { fail Error.Corrupt }
 }
 
@@ -115,9 +124,7 @@ priv fn stream_rowid_overflow(mut p: Pager, spec: TreeSpec, row: WriteRow,
 priv fn stage_rowid_overflow_with(mut p: Pager, spec: TreeSpec, row: WriteRow,
                                   slots: [Field], codes: [u64], serials: u64, body: u64,
                                   mut out: std.bytes.Bytes) -> Chain needs { std.sys.Fs } fails { Error } {
-    if serials > 2_147_483_647 || body > 2_147_483_647 { fail Error.Corrupt }
-    let h = serial_header_len(serials)
-    if h > 2_147_483_647 - body { fail Error.Corrupt }
+    let .Some(h) = record_header_within(serials, body, 2_147_483_647) else { fail Error.Corrupt }
     let total = h + body
     let local = tr_cell_local(.TableLeaf, .Some(row.id), total, p.pool.geometry.usable)?
     if local >= total { fail Error.Corrupt }
@@ -468,9 +475,8 @@ priv fn change_cell(mut p: Pager, spec: TreeSpec, change: Change, mut tmp: TreeW
     require_edit(p)?
     tmp.pending_replace = .None
     let key: Key = match change {
-        .Add(k, _) => k
-        .Remove(k) => k
-        .Replace(k, _) => k
+        .Add(k, _) | .Remove(k) | .Replace(k, _) => k
+        .AddOverflow(row) | .ReplaceOverflow(row) => .Rowid(row.id)
     }
     tr_key_fits(spec, key)?
     if key is .Record(_, terms) {
@@ -498,9 +504,8 @@ priv fn change_cell_at(mut p: Pager, spec: TreeSpec, change: Change, h: ChangeHi
     require_edit(p)?
     tmp.pending_replace = .None
     let key: Key = match change {
-        .Add(k, _) => k
-        .Remove(k) => k
-        .Replace(k, _) => k
+        .Add(k, _) | .Remove(k) | .Replace(k, _) => k
+        .AddOverflow(row) | .ReplaceOverflow(row) => .Rowid(row.id)
     }
     tr_key_fits(spec, key)?
     if key is .Record(_, terms) {
@@ -528,34 +533,51 @@ priv fn change_cell_landed(mut p: Pager, spec: TreeSpec, change: Change, key: Ke
     let at = tmp.path[depth].page
     let slot = tmp.path[depth].child
     match change {
-        .Add(_, payload) => {
+        .Add(_, _) | .AddOverflow(_) => {
             if hit { fail Error.Corrupt }
-            if p.fast_paths && rowid is .Some(r) && (ln.kind is .TableLeaf) {
-                let usable = p.pool.geometry.usable
-                if usable >= 35 && payload.len != 0 && payload.len <= 2_147_483_647 && payload.len <= usable - 35 {
-                    editing = true
-                    if tr_local_leaf(mut p, spec, at, lt, ln, .Insert(slot), r, payload, mut tmp)? { return }
-                    cell_body(.TableLeaf, .Some(r), payload, .None, usable, mut tmp.cell)?
-                    tr_add_group(mut p, spec, at, slot, .Some(r), mut tmp)?
-                    balance(mut p, spec, depth.to_u32(), .None, mut tmp)?
-                    return
+            if change is .Add(_, payload) {
+                if p.fast_paths && rowid is .Some(r) && (ln.kind is .TableLeaf) {
+                    let usable = p.pool.geometry.usable
+                    if usable >= 35 && payload.len != 0 && payload.len <= 2_147_483_647 && payload.len <= usable - 35 {
+                        editing = true
+                        if tr_local_leaf(mut p, spec, at, lt, ln, .Insert(slot), r, payload, mut tmp)? { return }
+                        cell_body(.TableLeaf, .Some(r), payload, .None, usable, mut tmp.cell)?
+                        tr_add_group(mut p, spec, at, slot, .Some(r), mut tmp)?
+                        balance(mut p, spec, depth.to_u32(), .None, mut tmp)?
+                        return
+                    }
+                }
+                if p.fast_paths && (rowid is .None) && (ln.kind is .IndexLeaf) {
+                    let max_local = tr_index_max_local(p.pool.geometry)
+                    if payload.len != 0 && payload.len <= max_local {
+                        editing = true
+                        if tr_local_index_add(mut p, spec, at, lt, ln, slot, payload, mut tmp)? { return }
+                        tr_add_group(mut p, spec, at, slot, .None, mut tmp)?
+                        balance(mut p, spec, depth.to_u32(), .None, mut tmp)?
+                        return
+                    }
                 }
             }
-            if p.fast_paths && (rowid is .None) && (ln.kind is .IndexLeaf) {
-                let max_local = tr_index_max_local(p.pool.geometry)
-                if payload.len != 0 && payload.len <= max_local {
-                    editing = true
-                    if tr_local_index_add(mut p, spec, at, lt, ln, slot, payload, mut tmp)? { return }
-                    tr_add_group(mut p, spec, at, slot, .None, mut tmp)?
-                    balance(mut p, spec, depth.to_u32(), .None, mut tmp)?
-                    return
-                }
+            // Staging aborts/poisons its own chain; editing starts once it is staged.
+            let staged: Option<Chain> = match change {
+                .Add(_, payload) => tr_stage(mut p, spec, tr_leaf_kind(spec), rowid, payload, mut tmp.cell)?,
+                .AddOverflow(row) => .Some(stage_rowid_overflow(mut p, spec, row, mut tmp.cell)?),
+                _ => fail Error.Corrupt,
             }
-            let kind = tr_leaf_kind(spec)
-            // tr_stage aborts its own chain; editing starts once it is staged.
-            let staged = tr_stage(mut p, spec, kind, rowid, payload, mut tmp.cell)?
             editing = true
-            install_staged_add(mut p, spec, depth, at, slot, rowid, lt, ln, move staged, mut tmp)?
+            let local = if staged is .None {
+                try tr_local_node(mut p, spec, at, lt, ln, .Insert(slot), mut tmp)
+            } else {
+                try tr_local(mut p, spec, at, .Insert(slot), mut tmp)
+            }
+            let (done, staged) = tr_or_abort(mut p, move staged, move local)?
+            if done {
+                tr_finish(mut p, move staged, at, slot)?
+                return
+            }
+            let ready = try tr_add_group(mut p, spec, at, slot, rowid, mut tmp)
+            let (_, staged) = tr_or_abort(mut p, move staged, move ready)?
+            balance(mut p, spec, depth.to_u32(), move staged, mut tmp)?
         }
         .Remove(_) => {
             if !hit { fail Error.Corrupt }
@@ -565,10 +587,10 @@ priv fn change_cell_landed(mut p: Pager, spec: TreeSpec, change: Change, key: Ke
             }
             tr_remove_hit(mut p, spec, pinned, mut tmp)?
         }
-        .Replace(_, payload) => {
+        .Replace(_, _) | .ReplaceOverflow(_) => {
             if !hit { fail Error.Corrupt }
             if ln.kind is .TableBranch { fail Error.Corrupt }
-            if p.fast_paths && rowid is .Some(r) && (ln.kind is .TableLeaf) {
+            if change is .Replace(_, payload) && p.fast_paths && rowid is .Some(r) && (ln.kind is .TableLeaf) {
                 if landed is .RowidCell { has_overflow, begin, end } && !has_overflow {
                     let usable = p.pool.geometry.usable
                     if usable >= 35 && payload.len != 0 && payload.len <= 2_147_483_647 && payload.len <= usable - 35 {
@@ -587,83 +609,32 @@ priv fn change_cell_landed(mut p: Pager, spec: TreeSpec, change: Change, key: Ke
                 }
             }
             let kind = if tr_leaf(ln.kind) { ln.kind } else { NodeKind.IndexLeaf }
-            let staged = tr_stage(mut p, spec, kind, rowid, payload, mut tmp.cell)?
+            let staged: Option<Chain> = match change {
+                .Replace(_, payload) => tr_stage(mut p, spec, kind, rowid, payload, mut tmp.cell)?,
+                .ReplaceOverflow(row) => .Some(stage_rowid_overflow(mut p, spec, row, mut tmp.cell)?),
+                _ => fail Error.Corrupt,
+            }
             editing = true
-            install_staged_replace(mut p, spec, depth, at, slot, rowid, lt, ln, move staged, mut tmp)?
+            if tr_leaf(ln.kind) {
+                let local = if staged is .None {
+                    try tr_replace_local_at(mut p, spec, at, lt, ln, slot, mut tmp)
+                } else {
+                    try tr_replace_local(mut p, spec, at, ln, slot, mut tmp)
+                }
+                let (done, staged) = tr_or_abort(mut p, move staged, move local)?
+                if done {
+                    tr_finish(mut p, move staged, at, slot)?
+                    return
+                }
+                let ready = try tr_regroup(mut p, spec, at, slot, rowid, mut tmp)
+                let (_, staged) = tr_or_abort(mut p, move staged, move ready)?
+                balance(mut p, spec, depth.to_u32(), move staged, mut tmp)?
+                return
+            }
+            let ready = try tr_replace_group(mut p, spec, at, ln, slot, rowid, mut tmp)
+            let (_, staged) = tr_or_abort(mut p, move staged, move ready)?
+            balance(mut p, spec, depth.to_u32(), move staged, mut tmp)?
         }
-    }
-}
-
-priv fn install_staged_add(mut p: Pager, spec: TreeSpec, depth: u64, at: PageId, slot: u32,
-                           rowid: Option<i64>, lt: Ticket, ln: Node, move staged: Option<Chain>,
-                           mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
-    let local = if staged is .None {
-        try tr_local_node(mut p, spec, at, lt, ln, .Insert(slot), mut tmp)
-    } else {
-        try tr_local(mut p, spec, at, .Insert(slot), mut tmp)
-    }
-    let (done, after_local) = tr_or_abort(mut p, move staged, move local)?
-    if done {
-        tr_finish(mut p, move after_local, at, slot)?
-        return
-    }
-    let ready = try tr_add_group(mut p, spec, at, slot, rowid, mut tmp)
-    let (_, after_group) = tr_or_abort(mut p, move after_local, move ready)?
-    balance(mut p, spec, depth.to_u32(), move after_group, mut tmp)?
-}
-
-priv fn install_staged_replace(mut p: Pager, spec: TreeSpec, depth: u64, at: PageId, slot: u32,
-                               rowid: Option<i64>, lt: Ticket, ln: Node, move staged: Option<Chain>,
-                               mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
-    if tr_leaf(ln.kind) {
-        let local = if staged is .None {
-            try tr_replace_local_at(mut p, spec, at, lt, ln, slot, mut tmp)
-        } else {
-            try tr_replace_local(mut p, spec, at, ln, slot, mut tmp)
-        }
-        let (done, after_local) = tr_or_abort(mut p, move staged, move local)?
-        if done {
-            tr_finish(mut p, move after_local, at, slot)?
-            return
-        }
-        let ready = try tr_regroup(mut p, spec, at, slot, rowid, mut tmp)
-        let (_, after_group) = tr_or_abort(mut p, move after_local, move ready)?
-        balance(mut p, spec, depth.to_u32(), move after_group, mut tmp)?
-        return
-    }
-    let ready = try tr_replace_group(mut p, spec, at, ln, slot, rowid, mut tmp)
-    let (_, after_group) = tr_or_abort(mut p, move staged, move ready)?
-    balance(mut p, spec, depth.to_u32(), move after_group, mut tmp)?
-}
-
-/// Insert or replace an overflowing rowid-table row by streaming its record
-/// directly into `tmp.cell` and a fresh overflow chain (no full-record buffer).
-@cold
-priv fn change_rowid_overflow(mut p: Pager, spec: TreeSpec, row: WriteRow, op: RowidWrite,
-                              hint: Option<view ChangeHint>, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
-    require_edit(p)?
-    tmp.pending_replace = .None
-    let key = Key.Rowid(row.id)
-    tr_key_fits(spec, key)?
-    let (hit, ln, lt): (bool, Node, Ticket) = if hint is .Some(h) && tr_hint_ok(p, spec, key, h, tmp.path.view_of()) {
-        let live_t = if tr_ticket_live(p, h.ticket, h.page) { h.ticket } else { fetch(mut p, h.page, .Current, .Seek)? }
-        (!(h.landed is .Miss), h.node, live_t)
-    } else {
-        let (found, n, t) = tr_rowid_hit(mut p, spec, row.id, mut tmp.path)?
-        (found is .Some, n, t)
-    }
-    match op {
-        .Add => if hit { fail Error.Corrupt },
-        .Replace => if !hit || (ln.kind is .TableBranch) { fail Error.Corrupt },
-    }
-    let depth = tmp.path.len() - 1
-    let at = tmp.path[depth].page
-    let slot = tmp.path[depth].child
-    let staged: Option<Chain> = .Some(stage_rowid_overflow(mut p, spec, row, mut tmp.cell)?)
-    errdefer { p.phase = .Poisoned }
-    match op {
-        .Add => install_staged_add(mut p, spec, depth, at, slot, .Some(row.id), lt, ln, move staged, mut tmp)?,
-        .Replace => install_staged_replace(mut p, spec, depth, at, slot, .Some(row.id), lt, ln, move staged, mut tmp)?,
     }
 }
 

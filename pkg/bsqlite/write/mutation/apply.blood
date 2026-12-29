@@ -576,7 +576,7 @@ priv fn mu_account(mut facts: Evidence, table: TableId, row: WriteRow, adding: b
     }
 }
 
-// Both encoders finish before the first borrowed slice reaches change_cell.
+// For non-rowid trees, both encoders finish before the first borrowed slice reaches change_cell.
 // Only an equal *primary* key may be replaced in place; a changed secondary
 // is removed and reinserted even when its collation considers it equal.
 @derive(Copy)
@@ -637,25 +637,21 @@ priv fn mu_check_insert_hinted(mut p: Pager, cat: Catalog, table: TableId, facts
     .Apply
 }
 
+@derive(Copy, Eq)
+priv enum RowidWrite { Add, Replace }
+
 /// Insert or replace a rowid-table row, streaming overflowing records directly
 /// into the overflow chain instead of buffering them in `work.val_buf`.
 priv fn write_rowid_cell(mut p: Pager, spec: TreeSpec, row: WriteRow, op: RowidWrite,
                          hint: Option<view ChangeHint>, mut work: StatementWork,
                          mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
-    let slots = spec.slots.view_of()
-    let usable = p.pool.geometry.usable
-    if usable >= 35 {
-        if !put_record_within(row.vals.view_of(), row.id, slots, usable - 35, mut work.val_buf.bytes)? {
-            change_rowid_overflow(mut p, spec, row, op, hint, mut tmp)?
-            return
-        }
-    } else {
-        encode_record_into(row, slots, mut work.val_buf)?
-    }
-    let after = work.val_buf.bytes.view_of()
-    let change: Change = match op {
-        .Add => .Add(.Rowid(row.id), after),
-        .Replace => .Replace(.Rowid(row.id), after),
+    let fits = put_record_within(row.vals.view_of(), row.id, spec.slots.view_of(),
+                                 p.pool.geometry.usable - 35, mut work.val_buf.bytes)?
+    let change: Change = match (op, fits) {
+        (.Add, true) => .Add(.Rowid(row.id), work.val_buf.bytes.view_of()),
+        (.Add, false) => .AddOverflow(row),
+        (.Replace, true) => .Replace(.Rowid(row.id), work.val_buf.bytes.view_of()),
+        (.Replace, false) => .ReplaceOverflow(row),
     }
     match hint {
         .Some(h) => change_cell_at(mut p, spec, change, h, mut tmp)?,
@@ -676,15 +672,13 @@ priv fn mu_add_tree(mut p: Pager, spec: TreeSpec, row: WriteRow,
 
 priv fn mu_add_tree_at(mut p: Pager, spec: TreeSpec, row: WriteRow, h: ChangeHint,
                   val_ready: bool, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
-    if spec.kind is .Rowids && !val_ready {
+    if spec.kind is .Rowids {
         write_rowid_cell(mut p, spec, row, .Add, .Some(h), mut work, mut tmp)?
         return
     }
     if !val_ready { encode_record_into(row, spec.slots.view_of(), mut work.val_buf)? }
     let after = work.val_buf.bytes.view_of()
-    let terms = spec.order.len().to_u32()
-    let key: Key = if spec.kind is .Rowids { .Rowid(row.id) } else { .Record(after, terms) }
-    change_cell_at(mut p, spec, .Add(key, after), h, mut tmp)?
+    change_cell_at(mut p, spec, .Add(.Record(after, spec.order.len().to_u32()), after), h, mut tmp)?
 }
 
 priv fn mu_write_insert_hinted(mut p: Pager, cat: Catalog, table: TableId, mut facts: Evidence,

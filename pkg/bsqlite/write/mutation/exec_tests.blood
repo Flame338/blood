@@ -425,6 +425,39 @@ test "overflow rowid insert and update stream records without buffering work.val
         assert rows.rows[4].vals[0] is .Int(10)
         assert blob_is(rows.rows[4].vals[1], upd3.view_of())
 
+
+        // Wide row of 60 short TEXT columns (100 B each = 6,000 B body) coalesces into
+        // the 4 KiB scratch buffer instead of issuing one overflow-page patch per column.
+        let tddl = std.bytes.Bytes.with_capacity(1024u64)
+        let tins = std.bytes.Bytes.with_capacity(512u64)
+        let tvals: Vec<OwnedVal> = Vec.with_capacity(60u64)
+        tddl.push_str("CREATE TABLE wide_txt(id INTEGER PRIMARY KEY")
+        tins.push_str("INSERT INTO wide_txt VALUES(1")
+        for c in 0u64..60u64 {
+            let pnum = c + 1u64
+            tddl.push_str(", s${c} TEXT")
+            tins.push_str(", ?${pnum}")
+            tvals.push(.Text(Vec.filled(100u64, (0x41u64 + (c % 26u64)).to_u8())))
+        }
+        tddl.push_str(")")
+        tins.push_str(")")
+        let _ = db.exec(std.bytes.to_str(tddl.view_of())?)?
+        db.session.work.val_buf.bytes = std.bytes.Bytes.new()
+        let _ = db.exec("BEGIN")?
+        let mut_before = db.session.pager.mutation.raw
+        let _ = db.exec_params(std.bytes.to_str(tins.view_of())?, tvals.view_of())?
+        let mut_delta = db.session.pager.mutation.raw - mut_before
+        let _ = db.exec("COMMIT")?
+        assert db.session.work.val_buf.bytes.cap() == 0
+        // ~41 of the 60 columns land in the 4,092-byte overflow tail; uncoalesced writes
+        // would bump pager.mutation at least once per column (> 40).
+        assert mut_delta < 32
+        let tgot = db.query("SELECT s0, s25, s59 FROM wide_txt WHERE id = 1")?
+        assert tgot.rows.len() == 1
+        assert text_is(tgot.rows[0].vals[0], Vec.filled(100u64, 0x41u8).view_of())
+        assert text_is(tgot.rows[0].vals[1], Vec.filled(100u64, 0x5au8).view_of())
+        assert text_is(tgot.rows[0].vals[2], Vec.filled(100u64, (0x41u64 + (59u64 % 26u64)).to_u8()).view_of())
+
         assert integrity_ok(mut db)?
         assert !db.is_poisoned()
 
