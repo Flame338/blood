@@ -35,19 +35,22 @@ priv fn link_on_path(name: str) -> Option<str> needs { std.os.Libc } {
     link_on_path_style(env_text("PATH"), name, host_path_style())
 }
 
-/// The `wasm-ld` this box links a WebAssembly module with: `BLOOD_WASM_LD` when set, else the
-/// newest versioned linker on `PATH` before system directories, LLVM 23 kegs, older versioned
-/// linkers on `PATH` before system directories, and unversioned `wasm-ld` on `PATH` before system
-/// directories and keg-only fallbacks. A missing one surfaces as `LinkFault.Spawn`, naming the
-/// program the link wanted.
+/// The `wasm-ld` this box links a WebAssembly module with: `BLOOD_WASM_LD` when set; on Windows,
+/// else a sibling `wasm-ld` beside `BLOOD_CC` (when set and resolved), `wasm-ld-23` then `wasm-ld`
+/// on `PATH`, and standard LLVM directories; on POSIX, else the newest versioned linker on `PATH`
+/// before system directories, LLVM 23 kegs, older versioned linkers on `PATH` before system
+/// directories, and unversioned `wasm-ld` on `PATH` before system directories and keg-only
+/// fallbacks. A missing one surfaces as `LinkFault.Spawn`, naming the program the link wanted.
 pub fn link_wasm_ld_program() -> str needs { std.os.Libc } {
     let ov = env_text("BLOOD_WASM_LD")
     if std.os.target() is .Windows {
         if ov != "" { return ov }
-        if link_on_path("wasm-ld-23") is .Some(value) { return value }
-        if link_on_path("wasm-ld") is .Some(value) { return value }
-        if link_first_in_dirs_style(windows_llvm_dirs(), "wasm-ld", PathStyle.Windows) is .Some(value) { return value }
-        return "wasm-ld.exe"
+        return wasm_ld_windows_for(
+            env_text("BLOOD_CC"),
+            env_text("PATH"),
+            env_text("PATHEXT"),
+            windows_llvm_dirs(),
+        )
     }
     resolve_wasm_ld_for(
         ov,
@@ -57,6 +60,29 @@ pub fn link_wasm_ld_program() -> str needs { std.os.Libc } {
         lld_posix_keg_dirs(),
         .Posix,
     )
+}
+
+/// Resolve `wasm-ld` on Windows after `BLOOD_WASM_LD`: when `blood_cc` resolves to an executable
+/// via [[host_tool_find_in_path_with]], prefer its sibling `wasm-ld-<major>.exe` (for versioned
+/// `clang-<major>`) then `wasm-ld.exe` via [[host_tool_find_cc_sibling]] before searching `PATH`
+/// (`wasm-ld-23`, then `wasm-ld`) and `extra_dirs`, falling back to `"wasm-ld.exe"`.
+priv fn wasm_ld_windows_for(
+    blood_cc: str,
+    path_env: str,
+    pathext_env: str,
+    extra_dirs: Vec<str>,
+) -> str needs { std.os.Libc } {
+    if host_tool_find_in_path_with(
+        blood_cc, path_env, pathext_env, extra_dirs, .Windows,
+    ) is .Some(cc_resolved) {
+        if host_tool_find_cc_sibling(cc_resolved, "wasm-ld", .Windows) is .Some(sibling) {
+            return sibling
+        }
+    }
+    if link_on_path_style(path_env, "wasm-ld-23", .Windows) is .Some(value) { return value }
+    if link_on_path_style(path_env, "wasm-ld", .Windows) is .Some(value) { return value }
+    if link_first_in_dirs_style(extra_dirs, "wasm-ld", .Windows) is .Some(value) { return value }
+    "wasm-ld.exe"
 }
 
 /// Resolve `wasm-ld` with `wasm_ld_override` first, then `wasm-ld-23` on `PATH` before system
@@ -185,11 +211,10 @@ priv fn link_elf_lld_for_android_choice_with(
 /// case-insensitive `.exe` or `.com` suffix stripped (never double-stripping `.exe.com` or
 /// `.com.exe`).
 priv fn win_native_basename_stem(prog: str) -> str {
-    let base = ascii_lower(path_basename(prog))
-    if base.ends_with(".exe") || base.ends_with(".com") {
-        base[0..(base.len() - 4)].clone()
-    } else {
-        base
+    let base = path_basename(prog)
+    match strip_win_native_suffix(base) {
+        .Some(stem) => ascii_lower(stem),
+        .None => ascii_lower(base),
     }
 }
 
@@ -199,6 +224,27 @@ priv fn win_native_basename_stem(prog: str) -> str {
 pub fn link_cc_is_clang(cc_path: str) -> bool {
     let base = win_native_basename_stem(cc_path)
     base == "clang" || base.starts_with("clang-") || base.starts_with("clang++") || base.ends_with("-clang") || base.ends_with("-clang++") || base.contains("-clang-")
+}
+
+/// Whether `cc_path` names a C++-mode compiler driver: matches any basename stem (after stripping
+/// Windows `.exe`/`.com`) containing `++` at the end or immediately followed by an ASCII digit,
+/// `-`, or `.` (covering `clang++`, `c++`, `g++`, `<triple>-`-prefixed and attached-version aliases
+/// such as `arm64-apple-darwin-clang++21`, `clang-g++21`, `g++14`, and `clang++-mp-18`, while
+/// excluding tools such as `c++filt` and `g++filt`).
+pub fn link_cc_is_cxx(cc_path: str) -> bool {
+    let base = win_native_basename_stem(cc_path)
+    let n = base.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if base.byte(i) == '+' && base.byte(i + 1u64) == '+' {
+            let after = i + 2u64
+            if after == n { return true }
+            let c = base.byte(after)
+            if c == '-' || c == '.' || std.text.is_ascii_digit(c) { return true }
+        }
+        i += 1u64
+    }
+    false
 }
 
 /// Resolve a bare `BLOOD_CC` name on Windows in the same order as the compiler identity probe
@@ -521,7 +567,7 @@ pub fn cc_scrubbed_env() -> Vec<str> needs { std.os.Libc } {
 
 /// Whether `cc_path` is a bare default Clang spelling: empty, `clang`, `clang.exe`, or `/usr/bin/clang`.
 priv fn cc_is_bare_default(cc_path: str) -> bool {
-    cc_path == "" || cc_path == "clang" || ascii_eq_ignore_case(cc_path, "clang.exe") || cc_path == "/usr/bin/clang"
+    cc_path == "" || cc_path == "clang" || std.text.eq_ignore_ascii_case(cc_path, "clang.exe") || cc_path == "/usr/bin/clang"
 }
 
 /// Resolve `cc_path` for `target`: honors `BLOOD_CC` and explicit paths (resolving bare
@@ -531,7 +577,7 @@ priv fn cc_is_bare_default(cc_path: str) -> bool {
 pub fn cc_resolve_for_target(cc_path: str, target: Target) -> str needs { std.os.Libc } {
     let ov = env_text("BLOOD_CC")
     if ov != "" {
-        if ascii_eq_ignore_case(cc_path, ov) { return cc_resolve_override(cc_path) }
+        if std.text.eq_ignore_ascii_case(cc_path, ov) { return cc_resolve_override(cc_path) }
         return cc_path.clone()
     }
     let is_wasm = target.obj_format() is compiler.ObjFormat.Wasm
@@ -1641,7 +1687,7 @@ priv fn run_tool_version(exe: str) -> Option<std.sys.Output> needs { std.os.Libc
     run_tool_version_with_timeout(exe, CLANG_PROBE_TIMEOUT_NS)
 }
 
-/// Probe `<cc_prog> --version` ONLY on error paths to report Clang < 16 with its actual major version.
+/// Probe `<cc_prog> --version` for its major version (error diagnostics and earlier plain `clang` on Linux `PATH`).
 pub fn probe_clang_major(cc_prog: str) -> Option<u64> needs { std.os.Libc } {
     if !link_cc_is_clang(cc_prog) { return .None }
     let .Some(out) = run_tool_version(cc_prog) else { return .None }
@@ -1657,15 +1703,6 @@ priv fn link_path_is_abs_for(path: str, style: PathStyle) -> bool {
 }
 
 priv const LINK_PROG_NAME_MAX_BYTES: u64 = 65536u64
-
-/// Whether `path` contains a directory separator (or Windows drive) for `style`, so POSIX
-/// `posix_spawnp` will not search `PATH` for a bare name (including one with a literal `\`).
-priv fn link_path_has_sep_for(path: str, style: PathStyle) -> bool {
-    match style {
-        .Posix => path.contains("/")
-        .Windows => path_has_sep_or_drive(path)
-    }
-}
 
 /// Whether a `-print-prog-name=` probe also passes `-v` and rejects an active Clang default
 /// configuration file (`Configuration file: ...`).
@@ -1718,7 +1755,7 @@ priv fn link_print_prog_name(
     let found = raw[0u64..end].clone()
     if found.contains("\n") || found.contains("\r") || host_tool_has_nul(found) { return .None }
     // Clang echoes a name it found nowhere; the link would refuse it, so nothing is known.
-    if !link_path_has_sep_for(found, style) { return .None }
+    if !path_is_explicit(found, style) { return .None }
     .Some(found)
 }
 

@@ -21,7 +21,9 @@ trees, `par_walk.blood` provides a descriptor-relative work-stealing walker.
   (`resolve_global_ignore`). Ignore files strip leading UTF-8 BOMs and stack in precedence tiers
   (`add_tiered` / `add_bytes_tiered`). `GitIgnorePolicy { RepoOnly, Always, ForceRepo, Never }` decides
   whether `.gitignore` waits for a repository (`RepoOnly` is `rg --require-git`, the default;
-  `Always` is `--no-require-git`); callers also choose whether `.git` is entered and whether hidden
+  `Always` is `--no-require-git`; `ForceRepo` honors `.gitignore` including ancestor files when no
+  `.git` exists while still isolating at real `.git` boundaries); callers also choose whether `.git`
+  is entered and whether hidden
   entries are shown.
 - **Every ignore source has its own switch.** `IgnoreOptions` carries `no_ignore_dot`
   (`--no-ignore-dot`: no `.ignore`/`.rgignore`/`.fdignore`), `no_ignore_global`
@@ -70,7 +72,7 @@ trees, `par_walk.blood` provides a descriptor-relative work-stealing walker.
   `glob_at_plain_bytes` (with opt-in `GlobstarMode.MultiStar` for whole-segment `***`+ runs).
 - `Walk` / `Options` / `Entry` — `GitIgnorePolicy`, `IgnoreOptions`, `Options.new` (`Vec<std.path.OsPath>`),
   `Options.from_strs` (`[str]`), `max_depth: Option<u64>`, `tool`, `one_file_system`, `resolve_global_ignore`,
-  `root_stat`, `Walk.new`, `Walk.next` (`std.sys.Fs`), `Walk.next_raw` (raw `DirFd`), `Walk.all_errors`, `dir_dev`.
+  `root_stat`, `Walk.new`, `Walk.next` (`std.sys.Fs`), `Walk.next_raw` (raw `DirFd`), `Walk.all_errors`, `dir_dev`, `dir_file_id`.
   `Entry.{path,rel,name}` are `std.path.OsPath`. An explicit non-regular root (`/dev/null`, a FIFO) is yielded
   like `rg --files /dev/null` answers it; do not interleave `next` and `next_raw` on one `Walk`.
 - `RootIgnore` / `DirIgnore` — `is_ignored_entry` and `entry_verdict` (taking `EntryKind`; `Some(true)` ignored,
