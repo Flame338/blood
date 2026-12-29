@@ -24,6 +24,7 @@ priv const DC_MAX_LOG_BYTES: u64 = 1024u64 * 1024u64
 priv const DC_MAX_DUMP_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 priv const DC_MAX_SMALL_OUT_BYTES: u64 = 64u64 * 1024u64
 priv const DC_MAX_XML_ATTRS: u64 = 4096u64
+priv const DC_MAX_XML_DEPTH: u64 = 1024u64
 priv const DC_REVERSE_TAB_CMD: str =
     "input keycombination SHIFT_LEFT TAB; input keyevent MOVE_END DPAD_RIGHT; input text Q"
 
@@ -123,7 +124,9 @@ priv fn dc_check_reverse_tab_xml(raw: [u8]) fails { DcError } {
     })
     s.try_push(raw) catch { e => fail DcError { message: "Malformed uiautomator XML: $e" } }
     s.finish()
-    let depth: u64 = 0u64
+    // xml.Scanner does not match start/end tags; track open qualified-name spans into s.buffer()
+    // (stable because try_push is called once before finish and next never compacts).
+    let open: Vec<(u64, u64)> = Vec.new()
     let found = false
     loop {
         let step = s.next() catch { e => fail DcError { message: "Malformed uiautomator XML: $e" } }
@@ -134,30 +137,47 @@ priv fn dc_check_reverse_tab_xml(raw: [u8]) fails { DcError } {
         let qname = token.qualified(buf)
         match token.kind {
             .StartTag => {
-                if std.bytes.eq(qname, b"hierarchy") {
-                    depth += 1u64
-                } else if depth > 0u64 && std.bytes.eq(qname, b"node")
-                    && dc_node_is_focused_studio_q(token, buf)
-                {
+                if open.is_empty() {
+                    if !std.bytes.eq(qname, b"hierarchy") {
+                        fail DcError { message: "Malformed uiautomator XML: expected <hierarchy>" }
+                    }
+                } else if std.bytes.eq(qname, b"node") && dc_node_is_focused_studio_q(token, buf) {
                     found = true
                 }
+                if open.len() >= DC_MAX_XML_DEPTH {
+                    fail DcError {
+                        message: "Malformed uiautomator XML: nesting exceeds $DC_MAX_XML_DEPTH",
+                    }
+                }
+                open.push((token.name_start, token.name_end))
             },
             .EmptyTag => {
-                if depth == 0u64 && std.bytes.eq(qname, b"hierarchy") {
-                    fail DcError { message: "Expected StudioQ in the focused name field" }
+                if open.is_empty() {
+                    if std.bytes.eq(qname, b"hierarchy") {
+                        fail DcError { message: "Expected StudioQ in the focused name field" }
+                    }
+                    fail DcError { message: "Malformed uiautomator XML: expected <hierarchy>" }
                 }
-                if depth > 0u64 && std.bytes.eq(qname, b"node")
-                    && dc_node_is_focused_studio_q(token, buf)
-                {
+                if std.bytes.eq(qname, b"node") && dc_node_is_focused_studio_q(token, buf) {
                     found = true
                 }
             },
-            .EndTag => if depth > 0u64 && std.bytes.eq(qname, b"hierarchy") {
-                depth -= 1u64
-                if depth == 0u64 {
+            .EndTag => {
+                let top = open.pop() catch {
+                    std.NotFound { .. } => {
+                        fail DcError { message: "Malformed uiautomator XML: unexpected end tag" }
+                    },
+                }
+                if !std.bytes.eq(buf[top.0..top.1], qname) {
+                    fail DcError { message: "Malformed uiautomator XML: mismatched closing tag" }
+                }
+                if open.is_empty() {
                     if found { return }
                     fail DcError { message: "Expected StudioQ in the focused name field" }
                 }
+            },
+            .Cdata => if open.is_empty() {
+                fail DcError { message: "Malformed uiautomator XML: CDATA outside <hierarchy>" }
             },
             _ => (),
         }
@@ -401,7 +421,7 @@ test "android device checks: reverse-tab XML scanner, serial, and env gates" {
 
     assert (try dc_check_reverse_tab_xml(b"<hierarchy><node focused=\"true\" text=\"StudioQ\"/>"))
         == .Err(DcError { message: "Expected </hierarchy> in uiautomator dump" })
-    let rejected: [str; 11] = [
+    let rejected: [str; 17] = [
         "<hierarchy/>",
         "<hierarchy></hierarchy><node focused=\"true\" text=\"StudioQ\"/>",
         "<hierarchy><node2 focused=\"true\" text=\"StudioQ\"/></hierarchy>",
@@ -413,6 +433,12 @@ test "android device checks: reverse-tab XML scanner, serial, and env gates" {
         "<hierarchy><!-- <node focused=\"true\" text=\"StudioQ\"/> --></hierarchy>",
         "<hierarchy><![CDATA[<node focused=\"true\" text=\"StudioQ\"/>]]></hierarchy>",
         "<hierarchy><node focused=\"true\" text=\"StudioQ\"/><node ",
+        "<hierarchy><node focused=\"true\" text=\"StudioQ\"></hierarchy>",
+        "<hierarchy><node focused=\"true\" text=\"StudioQ\"></other></hierarchy>",
+        "<hierarchy></node><node focused=\"true\" text=\"StudioQ\"/></hierarchy>",
+        "</hierarchy><hierarchy><node focused=\"true\" text=\"StudioQ\"/></hierarchy>",
+        "<other><hierarchy><node focused=\"true\" text=\"StudioQ\"/></hierarchy></other>",
+        "<![CDATA[x]]><hierarchy><node focused=\"true\" text=\"StudioQ\"/></hierarchy>",
     ]
     for sample in rejected {
         assert (try dc_check_reverse_tab_xml(sample)) is .Err(_)
@@ -423,9 +449,15 @@ test "android device checks: reverse-tab XML scanner, serial, and env gates" {
     repeated.push("</hierarchy>")
     assert (try dc_check_reverse_tab_xml(repeated)) is .Err(_)
 
+    let deep = std.text.with_capacity(7_000u64)
+    deep.push("<hierarchy>")
+    for _ in 0u64..DC_MAX_XML_DEPTH { deep.push("<node>") }
+    assert (try dc_check_reverse_tab_xml(deep)) is .Err(e_dp)
+        && e_dp.message.contains("nesting exceeds")
+
     let valid = "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>"
-    valid.push("<hierarchy rotation=\"0\"><node\n  text=\"Studio&#81;\"\n  focused=\"true\"/>")
-    valid.push("</hierarchy>UI hierchary dumped to: /dev/tty\n")
+    valid.push("<hierarchy rotation=\"0\"><node\n  text=\"Studio&#81;\"\n  focused=\"true\">")
+    valid.push("<node/></node></hierarchy>UI hierchary dumped to: /dev/tty\n")
     assert (try dc_check_reverse_tab_xml(valid)) is .Ok(())
 
     // Env gates fail loudly on empty, invalid, non-UTF-8, or incomplete values.
@@ -506,28 +538,41 @@ test "android device checks: blending and surface-modes decode real PNGs via pkg
         defer td.close_quiet()
         let root = td.path()
 
-        // +-1 tolerance on encoded (230,240): (129,127,128) vs (128,128,128), opaque RGB8 PNG.
+        // Independent fixture literals (not copied from DC_*_SWATCHES); +-1 on encoded (230,240).
         let enc_sw: [DcSwatch; 4] = [
             DcSwatch { x: 230u32, y: 240u32, r: 129u8, g: 127u8, b: 128u8 },
-            DC_ENCODED_SWATCHES[1u64],
-            DC_ENCODED_SWATCHES[2u64],
-            DC_ENCODED_SWATCHES[3u64],
+            DcSwatch { x: 700u32, y: 240u32, r: 117u8, g: 117u8, b: 117u8 },
+            DcSwatch { x: 220u32, y: 430u32, r: 224u8, g: 224u8, b: 224u8 },
+            DcSwatch { x: 250u32, y: 680u32, r: 40u8, g: 72u8, b: 104u8 },
+        ]
+        let lin_sw: [DcSwatch; 4] = [
+            DcSwatch { x: 230u32, y: 240u32, r: 188u8, g: 188u8, b: 188u8 },
+            DcSwatch { x: 700u32, y: 240u32, r: 167u8, g: 167u8, b: 167u8 },
+            DcSwatch { x: 220u32, y: 430u32, r: 241u8, g: 241u8, b: 241u8 },
+            DcSwatch { x: 250u32, y: 680u32, r: 57u8, g: 104u8, b: 152u8 },
+        ]
+        let bad_lin_sw: [DcSwatch; 4] = [
+            lin_sw[0u64], lin_sw[1u64], lin_sw[2u64],
+            DcSwatch { x: 250u32, y: 680u32, r: 59u8, g: 104u8, b: 152u8 },
         ]
         let enc_png = dc_make_png(701u32, 681u32, 255u8, enc_sw, 255u8)?
         // Non-opaque alpha exercises RGBA8 PNG encoding/decoding.
-        let lin_png = dc_make_png(701u32, 681u32, 0u8, DC_LINEAR_SWATCHES, 200u8)?
+        let lin_png = dc_make_png(701u32, 681u32, 0u8, lin_sw, 200u8)?
+        let bad_lin_png = dc_make_png(701u32, 681u32, 0u8, bad_lin_sw, 200u8)?
         let small_png = dc_make_png(100u32, 100u32, 255u8, [], 255u8)?
         let bad_sw = [DcSwatch { x: 230u32, y: 240u32, r: 130u8, g: 128u8, b: 128u8 }]
         let bad_png = dc_make_png(701u32, 681u32, 255u8, bad_sw, 255u8)?
 
         let enc = std.path.join(root, "enc.png")
         let lin = std.path.join(root, "lin.png")
+        let bad_lin = std.path.join(root, "bad-lin.png")
         let small = std.path.join(root, "small.png")
         let frag = std.path.join(root, "frag.png")
         let ppm = std.path.join(root, "not.png")
         let bad = std.path.join(root, if std.os.windows() { "bad.png" } else { "bad\x1b.png" })
         std.sys.Fs.write_atomic(enc, enc_png.view_of())?
         std.sys.Fs.write_atomic(lin, lin_png.view_of())?
+        std.sys.Fs.write_atomic(bad_lin, bad_lin_png.view_of())?
         std.sys.Fs.write_atomic(small, small_png.view_of())?
         // 24-byte PNG prefix fragment and valid PPM must both be rejected.
         std.sys.Fs.write_atomic(frag, enc_png.view_of()[0u64..24u64])?
@@ -535,6 +580,8 @@ test "android device checks: blending and surface-modes decode real PNGs via pkg
         std.sys.Fs.write_atomic(bad, bad_png.view_of())?
 
         assert (try dc_check_blending(enc, .Some(lin.clone()))) is .Ok(())
+        assert (try dc_check_blending(enc, .Some(bad_lin))) is .Err(e_bl)
+            && e_bl.message.contains("expected 57 104 152, got 59 104 152")
         assert (try dc_check_blending(small, .None)) is .Err(e_sm)
             && e_sm.message.contains("outside PNG bounds 100x100")
         assert (try dc_check_blending(frag, .None)) is .Err(e_fr)
@@ -552,12 +599,17 @@ test "android device checks: blending and surface-modes decode real PNGs via pkg
         let blue_sw = [DcSwatch { x: 100u32, y: 1400u32, r: 0x52u8, g: 0x92u8, b: 0xceu8 }]
         let black_png = dc_make_png(101u32, 1401u32, 255u8, black_sw, 255u8)?
         let blue_png = dc_make_png(101u32, 1401u32, 255u8, blue_sw, 255u8)?
-        for c in DC_SURFACE_CASES {
-            let txt = "noise\nformat=${c.format} z=${c.z} \x1b[31mok\n"
-            std.sys.Fs.write_atomic(std.path.join(sdir, "surf-${c.mode}.txt"), txt)?
-            let is_black = c.expected[0u64] == 0u8
-            let data = if is_black { black_png.view_of() } else { blue_png.view_of() }
-            std.sys.Fs.write_atomic(std.path.join(sdir, "surf-${c.mode}.png"), data)?
+        let surf_specs: [(str, str, bool); 4] = [
+            ("linear", "format=4 z=-2", true),
+            ("encoded", "format=4 z=-2", true),
+            ("linear-overlay", "format=-3 z=-1", false),
+            ("encoded-overlay", "format=-3 z=-1", false),
+        ]
+        for sp in surf_specs {
+            let txt = "noise\n${sp.1} \x1b[31mok\n"
+            std.sys.Fs.write_atomic(std.path.join(sdir, "surf-${sp.0}.txt"), txt)?
+            let data = if sp.2 { black_png.view_of() } else { blue_png.view_of() }
+            std.sys.Fs.write_atomic(std.path.join(sdir, "surf-${sp.0}.png"), data)?
         }
         let lines = dc_check_surface_modes(sdir)?
         assert lines.len() == 4u64

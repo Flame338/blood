@@ -358,21 +358,25 @@ test "ui: ci_pkg_select_targets picks ui_tests for shader inputs and keeps zero-
         "pkg/ui/ui_clips.h",
     ]
     for path in expected_inputs {
-        let picked = ci_pkg_select_targets(members, ["M\t${path}"]).ok() ?? []
+        let .Ok(picked) = ci_pkg_select_targets(members, ["M\t${path}"]) else {
+            assert false
+            return
+        }
         assert picked.contains(want)
         assert picked.contains(("pkg/ui/", "pkg/ui"))
     }
-    for other in ["pkg/ui/style.blood", "pkg/ui/mac/metal_mac.m", "pkg/ui/win/d3d12_win.c"] {
-        let picked = ci_pkg_select_targets(members, ["M\t${other}"]).ok() ?? []
-        assert !picked.contains(want)
+    assert ci_pkg_select_targets(members, ["M\tpkg/ui/style.blood"])
+        == .Ok([("pkg/ui/style.blood", "pkg/ui")])
+    for other in ["pkg/ui/mac/metal_mac.m", "pkg/ui/win/d3d12_win.c"] {
+        assert ci_pkg_select_targets(members, ["M\t${other}"]) == .Ok([("pkg/ui/", "pkg/ui")])
     }
-    let no_bdev = ci_pkg_select_targets(["pkg/ui"], ["M\tpkg/ui/ui_clips.h"]).ok() ?? []
-    assert no_bdev == [("pkg/ui/", "pkg/ui")]
+    assert ci_pkg_select_targets(["pkg/ui"], ["M\tpkg/ui/ui_clips.h"])
+        == .Ok([("pkg/ui/", "pkg/ui")])
 
-    let subsumed = ci_pkg_select_targets(
+    let .Ok(subsumed) = ci_pkg_select_targets(
         members,
         ["M\tapps/bdev/package.blood", "M\tpkg/ui/ui_clips.h"],
-    ).ok() ?? []
+    ) else { assert false; return }
     assert subsumed.contains(("apps/bdev/", "apps/bdev")) && !subsumed.contains(want)
 
     if std.os.windows() { return }
