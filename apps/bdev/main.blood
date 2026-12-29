@@ -198,6 +198,12 @@ pub enum Cmd {
         @cli.Command(positional: true, help: "bench-bsqlite arguments", value_name: "ARG")
         args: Vec<str>,
     },
+    /// Run bsqlite SQLite-oracle fetch, fixture, comparison, and sync tools; flags are parsed raw.
+    @cli.Command(help: "Run bsqlite SQLite-oracle tools (see bsqlite-trust --help)")
+    BsqliteTrust {
+        @cli.Command(positional: true, help: "bsqlite-trust subcommand and arguments", value_name: "ARG")
+        args: Vec<str>,
+    },
     /// Run Blood CLI tools against system rivals (using the built-in runner); flags are parsed raw.
     @cli.Command(help: "Benchmark Blood CLI tools against system rivals (see bench-cli-suite --help)")
     BenchCliSuite {
@@ -465,6 +471,7 @@ pub fn exec_words(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
     if words.len() > 0u64 && words[0u64] == "bench-io-uring" { return bench_io_uring_words(words[1u64..words.len()]) }
     if words.len() > 0u64 && words[0u64] == "bench-run" { return bench_run_main(words[1u64..words.len()]) }
     if words.len() > 0u64 && words[0u64] == "bench-bsqlite" { return bench_bsqlite(words[1u64..words.len()]) }
+    if words.len() > 0u64 && words[0u64] == "bsqlite-trust" { return bsqlite_trust(words[1u64..words.len()]) }
     if words.len() > 0u64 && words[0u64] == "bench-cli-suite" { return bench_cli_suite(words[1u64..words.len()]) }
     if words.len() > 0u64 && words[0u64] == "ab" { return run_ab(words[1u64..words.len()]) }
     if words.len() > 0u64 && words[0u64] == "ci" { return run_ci(words[1u64..words.len()]) }
@@ -519,6 +526,7 @@ pub fn exec_words(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
         Cmd.BenchIoUring { args } => bench_io_uring_words(args.view_of()),
         Cmd.BenchRun { args } => bench_run_main(args.view_of()),
         Cmd.BenchBsqlite { args } => bench_bsqlite(args.view_of()),
+        Cmd.BsqliteTrust { args } => bsqlite_trust(args.view_of()),
         Cmd.BenchCliSuite { args } => bench_cli_suite(args.view_of()),
         Cmd.Ab { args } => run_ab(args.view_of()),
         Cmd.Ci { args } => run_ci(args.view_of()),
