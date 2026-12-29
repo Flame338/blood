@@ -20,9 +20,13 @@ priv const ENC_OPEN: u8 = 1u8
 priv const ENC_COMPUTE: u8 = 2u8
 priv const ENC_RENDER: u8 = 3u8
 priv const ENC_FINISHED: u8 = 4u8
+priv const ENC_RENDER_BUILD: u8 = 5u8
 
 priv const BIND_BUF: u8 = 1u8
 priv const BIND_TEX: u8 = 2u8
+priv const BIND_SAMPLER: u8 = 3u8
+priv const BIND_BUF_DYN: u8 = 4u8
+priv const BIND_STORAGE_TEX: u8 = 5u8
 
 /// Operations that `SimGpuTape.inject_fault` can make fail deterministically.
 @derive(Copy, Eq, Show)
@@ -95,6 +99,7 @@ priv struct SimTex {
     priv device_gen: u64
     priv desc: TextureDesc
     priv data: Vec<u8>
+    priv surface_id: u64
 }
 
 @derive(Copy, Eq)
@@ -104,10 +109,21 @@ priv struct SimObj {
 }
 
 @derive(Copy, Eq)
+priv struct SimComputePipe {
+    priv id: u64
+    priv device_gen: u64
+    priv desc: ComputePipelineDesc
+}
+
 priv struct SimRenderPipe {
     priv id: u64
     priv device_gen: u64
-    priv desc: RenderPipelineDesc
+    priv color_formats: [TextureFormat; 8]
+    priv color_count: u32
+    priv depth_format: Option<TextureFormat>
+    priv samples: u32
+    priv push_constant_bytes: u32
+    priv vertex_buffers: Vec<VertexBufferLayout>
 }
 
 @derive(Copy, Eq)
@@ -115,6 +131,8 @@ priv struct SimBindEntry {
     priv binding: u32
     priv kind: u8
     priv res_id: u64
+    priv offset: u64
+    priv size: u64
 }
 
 priv struct SimBindSet {
@@ -130,13 +148,44 @@ priv struct SimVbSlot {
 }
 
 @derive(Copy, Eq)
+priv struct SimPendingColor {
+    priv target: u64
+    priv resolve: u64
+}
+
+priv struct SimQuerySet {
+    priv id: u64
+    priv device_gen: u64
+    priv kind: QueryType
+    priv count: u32
+    priv values: Vec<u64>
+}
+
+@derive(Copy, Eq)
+priv struct SimSurface {
+    priv id: u64
+    priv device_gen: u64
+    priv handle: NativeSurfaceHandle
+    priv config: SurfaceConfig
+    priv acquired: u64
+}
+
+@derive(Copy, Eq)
 priv enum SimCmd {
     CopyBuffer { src: u64, src_off: u64, dst: u64, dst_off: u64, len: u64 }
     CopyBufToTex { src: u64, src_off: u64, dst: u64, width: u32, height: u32, bpp: u32, src_bpr: u64 }
     CopyTexToBuf { src: u64, dst: u64, dst_off: u64, width: u32, height: u32, bpp: u32, dst_bpr: u64 }
+    FillBuffer { dst: u64, offset: u64, size: u64, word: u32 }
+    CopyTexture { src: u64, dst: u64, width: u32, height: u32, bpp: u32 }
     Dispatch { x: u32, y: u32, z: u32 }
+    DispatchIndirect { indirect: u64, offset: u64 }
     Draw { vertices: u32, instances: u32 }
     DrawIndexed { indices: u32, instances: u32 }
+    DrawIndirect { indirect: u64, offset: u64 }
+    DrawIndexedIndirect { indirect: u64, offset: u64 }
+    Barrier { scope: BarrierScope }
+    WriteTimestamp { query_set: u64, index: u32 }
+    ResolveQuerySet { query_set: u64, first: u32, count: u32, dst: u64, dst_offset: u64 }
 }
 
 priv struct SimDepList {
@@ -149,7 +198,9 @@ priv struct SimEncoder {
     priv device_gen: u64
     priv state: u8
     priv has_pipe: bool
-    priv render_stride: u32
+    priv active_cpipe: u64
+    priv active_rpipe: u64
+    priv render_push_bytes: u32
     priv has_index: bool
     priv index_elem_bytes: u64
     priv index_size: u64
@@ -158,12 +209,19 @@ priv struct SimEncoder {
     priv render_target_h: u32
     priv render_target_fmt: TextureFormat
     priv render_target_samples: u32
+    priv render_color_fmts: Vec<TextureFormat>
+    priv render_depth_fmt: Option<TextureFormat>
+    priv render_att_ids: Vec<u64>
+    priv pending_colors: Vec<SimPendingColor>
+    priv pending_depth: u64
     priv vbs: Vec<SimVbSlot>
     priv dep_bufs: SimDepList
     priv dep_texs: SimDepList
     priv dep_cpipes: SimDepList
     priv dep_rpipes: SimDepList
     priv dep_groups: SimDepList
+    priv dep_samplers: SimDepList
+    priv dep_qsets: SimDepList
     priv cmds: Vec<SimCmd>
 }
 
@@ -175,13 +233,16 @@ priv struct SimState {
     priv max_alloc_bytes: u64
     priv next_id: u64
     priv next_serial: u64
+    priv sim_clock_ns: u64
     priv buffers: Vec<SimBuf>
     priv textures: Vec<SimTex>
     priv buf_index: Map<u64, u64>
     priv tex_index: Map<u64, u64>
     priv shaders: Vec<SimObj>
     priv shader_index: Map<u64, u64>
-    priv compute_pipes: Vec<SimObj>
+    priv samplers: Vec<SimObj>
+    priv sampler_index: Map<u64, u64>
+    priv compute_pipes: Vec<SimComputePipe>
     priv cpipe_index: Map<u64, u64>
     priv render_pipes: Vec<SimRenderPipe>
     priv rpipe_index: Map<u64, u64>
@@ -189,6 +250,10 @@ priv struct SimState {
     priv bind_builder_index: Map<u64, u64>
     priv bind_groups: Vec<SimBindSet>
     priv bind_group_index: Map<u64, u64>
+    priv query_sets: Vec<SimQuerySet>
+    priv qset_index: Map<u64, u64>
+    priv surfaces: Vec<SimSurface>
+    priv surface_index: Map<u64, u64>
     priv encoders: Vec<SimEncoder>
     priv enc_index: Map<u64, u64>
     priv fences: Vec<SimFence>
@@ -217,12 +282,15 @@ priv fn sim_state_new() -> SimState {
         max_alloc_bytes: SIM_DEFAULT_MAX_ALLOC
         next_id: 1u64
         next_serial: 1u64
+        sim_clock_ns: 0u64
         buffers: []
         textures: []
         buf_index: Map.new()
         tex_index: Map.new()
         shaders: []
         shader_index: Map.new()
+        samplers: []
+        sampler_index: Map.new()
         compute_pipes: []
         cpipe_index: Map.new()
         render_pipes: []
@@ -231,6 +299,10 @@ priv fn sim_state_new() -> SimState {
         bind_builder_index: Map.new()
         bind_groups: []
         bind_group_index: Map.new()
+        query_sets: []
+        qset_index: Map.new()
+        surfaces: []
+        surface_index: Map.new()
         encoders: []
         enc_index: Map.new()
         fences: []
@@ -312,8 +384,13 @@ priv fn sim_record_group_deps(st: SimState, gi: u64, mut e: SimEncoder) {
     let entries = st.bind_groups[gi].entries.view_of()
     for i in 0..entries.len() {
         let entry = entries[i]
-        if entry.kind == BIND_BUF { sim_push_unique(mut e.dep_bufs, entry.res_id) }
-        else { sim_push_unique(mut e.dep_texs, entry.res_id) }
+        if entry.kind == BIND_BUF || entry.kind == BIND_BUF_DYN {
+            sim_push_unique(mut e.dep_bufs, entry.res_id)
+        } else if entry.kind == BIND_TEX || entry.kind == BIND_STORAGE_TEX {
+            sim_push_unique(mut e.dep_texs, entry.res_id)
+        } else if entry.kind == BIND_SAMPLER {
+            sim_push_unique(mut e.dep_samplers, entry.res_id)
+        }
     }
 }
 
@@ -324,9 +401,12 @@ priv trait SimIndexed {
 impl SimIndexed for SimBuf { fn sim_id(x: SimBuf) -> u64 { x.id } fn sim_gen(x: SimBuf) -> u64 { x.device_gen } }
 impl SimIndexed for SimTex { fn sim_id(x: SimTex) -> u64 { x.id } fn sim_gen(x: SimTex) -> u64 { x.device_gen } }
 impl SimIndexed for SimObj { fn sim_id(x: SimObj) -> u64 { x.id } fn sim_gen(x: SimObj) -> u64 { x.device_gen } }
-impl SimIndexed for SimBindSet { fn sim_id(x: SimBindSet) -> u64 { x.id } fn sim_gen(x: SimBindSet) -> u64 { x.device_gen } }
-impl SimIndexed for SimEncoder { fn sim_id(x: SimEncoder) -> u64 { x.id } fn sim_gen(x: SimEncoder) -> u64 { x.device_gen } }
+impl SimIndexed for SimComputePipe { fn sim_id(x: SimComputePipe) -> u64 { x.id } fn sim_gen(x: SimComputePipe) -> u64 { x.device_gen } }
 impl SimIndexed for SimRenderPipe { fn sim_id(x: SimRenderPipe) -> u64 { x.id } fn sim_gen(x: SimRenderPipe) -> u64 { x.device_gen } }
+impl SimIndexed for SimBindSet { fn sim_id(x: SimBindSet) -> u64 { x.id } fn sim_gen(x: SimBindSet) -> u64 { x.device_gen } }
+impl SimIndexed for SimQuerySet { fn sim_id(x: SimQuerySet) -> u64 { x.id } fn sim_gen(x: SimQuerySet) -> u64 { x.device_gen } }
+impl SimIndexed for SimSurface { fn sim_id(x: SimSurface) -> u64 { x.id } fn sim_gen(x: SimSurface) -> u64 { x.device_gen } }
+impl SimIndexed for SimEncoder { fn sim_id(x: SimEncoder) -> u64 { x.id } fn sim_gen(x: SimEncoder) -> u64 { x.device_gen } }
 
 priv fn sim_store_indexed<T: SimIndexed>(mut xs: Vec<T>, mut index: Map<u64, u64>, move item: T) {
     let idx = xs.len()
@@ -358,8 +438,12 @@ priv fn sim_store_tex(mut st: SimState, move tex: SimTex) { sim_store_indexed(mu
 priv fn sim_find_buf(st: SimState, id: u64) -> Option<u64> { sim_find_indexed(st.buffers.view_of(), st.buf_index, id, st.device_gen) }
 priv fn sim_find_tex(st: SimState, id: u64) -> Option<u64> { sim_find_indexed(st.textures.view_of(), st.tex_index, id, st.device_gen) }
 priv fn sim_has_obj_idx(st: SimState, xs: [SimObj], index: Map<u64, u64>, id: u64) -> bool { sim_find_indexed(xs, index, id, st.device_gen) is .Some(_) }
-priv fn sim_remove_obj_idx(mut xs: Vec<SimObj>, mut index: Map<u64, u64>, id: u64) -> bool { sim_remove_indexed(mut xs, mut index, id) }
+priv fn sim_find_sampler(st: SimState, id: u64) -> Option<u64> { sim_find_indexed(st.samplers.view_of(), st.sampler_index, id, st.device_gen) }
+priv fn sim_find_cpipe(st: SimState, id: u64) -> Option<u64> { sim_find_indexed(st.compute_pipes.view_of(), st.cpipe_index, id, st.device_gen) }
 priv fn sim_find_rpipe(st: SimState, id: u64) -> Option<u64> { sim_find_indexed(st.render_pipes.view_of(), st.rpipe_index, id, st.device_gen) }
+priv fn sim_find_qset(st: SimState, id: u64) -> Option<u64> { sim_find_indexed(st.query_sets.view_of(), st.qset_index, id, st.device_gen) }
+priv fn sim_find_surface(st: SimState, id: u64) -> Option<u64> { sim_find_indexed(st.surfaces.view_of(), st.surface_index, id, st.device_gen) }
+priv fn sim_remove_obj_idx(mut xs: Vec<SimObj>, mut index: Map<u64, u64>, id: u64) -> bool { sim_remove_indexed(mut xs, mut index, id) }
 priv fn sim_find_bind_set(st: SimState, xs: Vec<SimBindSet>, index: Map<u64, u64>, id: u64) -> Option<u64> { sim_find_indexed(xs.view_of(), index, id, st.device_gen) }
 priv fn sim_remove_bind_set(mut xs: Vec<SimBindSet>, mut index: Map<u64, u64>, id: u64) { let _ = sim_remove_indexed(mut xs, mut index, id) }
 
@@ -368,18 +452,56 @@ priv fn sim_find_enc(st: SimState, id: u64, expect_state: u8) -> Option<u64> {
     if st.encoders[i].state == expect_state { .Some(i) } else { .None }
 }
 
+priv fn sim_find_enc_raw(st: SimState, id: u64) -> Option<u64> {
+    let .Some(i) = st.enc_index.get_cloned(id) else { return .None }
+    if i < st.encoders.len() && st.encoders[i].id == id { .Some(i) } else { .None }
+}
+
 priv fn sim_remove_enc(mut st: SimState, id: u64) { let _ = sim_remove_indexed(mut st.encoders, mut st.enc_index, id) }
 priv fn sim_remove_buf(mut st: SimState, id: u64) -> bool { sim_remove_indexed(mut st.buffers, mut st.buf_index, id) }
-priv fn sim_remove_tex(mut st: SimState, id: u64) -> bool { sim_remove_indexed(mut st.textures, mut st.tex_index, id) }
+priv fn sim_remove_tex(mut st: SimState, id: u64) {
+    if sim_find_tex(st, id) is .Some(ti) {
+        let surface = st.textures[ti].surface_id
+        if surface != 0u64 {
+            if sim_find_surface(st, surface) is .Some(si) {
+                if st.surfaces[si].acquired == id { st.surfaces[si].acquired = 0u64 }
+            }
+        }
+    }
+    if sim_remove_indexed(mut st.textures, mut st.tex_index, id) {
+        st.ops.push(.DestroyTexture { id })
+    }
+}
 priv fn sim_remove_rpipe(mut st: SimState, id: u64) -> bool { sim_remove_indexed(mut st.render_pipes, mut st.rpipe_index, id) }
+
+priv fn sim_clear_encoder_pass_state(mut st: SimState, ei: u64) {
+    st.encoders[ei].has_pipe = false
+    st.encoders[ei].active_cpipe = 0u64
+    st.encoders[ei].active_rpipe = 0u64
+    st.encoders[ei].render_push_bytes = 0u32
+    st.encoders[ei].has_index = false
+    st.encoders[ei].index_elem_bytes = 0u64
+    st.encoders[ei].index_size = 0u64
+    st.encoders[ei].vbs.truncate(0u64)
+    st.encoders[ei].render_color_fmts.truncate(0u64)
+    st.encoders[ei].render_depth_fmt = .None
+    st.encoders[ei].render_att_ids.truncate(0u64)
+}
+
+priv fn sim_clear_pending_attachments(mut st: SimState, ei: u64) {
+    st.encoders[ei].pending_colors.truncate(0u64)
+    st.encoders[ei].pending_depth = 0u64
+}
 
 priv fn sim_entries_alive(st: SimState, entries: [SimBindEntry]) -> bool {
     for i in 0..entries.len() {
         let e = entries[i]
-        if e.kind == BIND_BUF {
+        if e.kind == BIND_BUF || e.kind == BIND_BUF_DYN {
             if sim_find_buf(st, e.res_id) is .None { return false }
-        } else if sim_find_tex(st, e.res_id) is .None {
-            return false
+        } else if e.kind == BIND_TEX || e.kind == BIND_STORAGE_TEX {
+            if sim_find_tex(st, e.res_id) is .None { return false }
+        } else if e.kind == BIND_SAMPLER {
+            if sim_find_sampler(st, e.res_id) is .None { return false }
         }
     }
     true
@@ -389,8 +511,10 @@ priv fn sim_validate_encoder_deps(st: SimState, ei: u64) -> bool {
     let e = st.encoders[ei]
     for i in 0..e.dep_bufs.items.len() { if sim_find_buf(st, e.dep_bufs.items[i]) is .None { return false } }
     for i in 0..e.dep_texs.items.len() { if sim_find_tex(st, e.dep_texs.items[i]) is .None { return false } }
-    for i in 0..e.dep_cpipes.items.len() { if !sim_has_obj_idx(st, st.compute_pipes.view_of(), st.cpipe_index, e.dep_cpipes.items[i]) { return false } }
+    for i in 0..e.dep_cpipes.items.len() { if sim_find_cpipe(st, e.dep_cpipes.items[i]) is .None { return false } }
     for i in 0..e.dep_rpipes.items.len() { if sim_find_rpipe(st, e.dep_rpipes.items[i]) is .None { return false } }
+    for i in 0..e.dep_samplers.items.len() { if sim_find_sampler(st, e.dep_samplers.items[i]) is .None { return false } }
+    for i in 0..e.dep_qsets.items.len() { if sim_find_qset(st, e.dep_qsets.items[i]) is .None { return false } }
     for i in 0..e.dep_groups.items.len() {
         let .Some(gi) = sim_find_bind_set(st, st.bind_groups, st.bind_group_index, e.dep_groups.items[i]) else { return false }
         if !sim_entries_alive(st, st.bind_groups[gi].entries.view_of()) { return false }
@@ -427,7 +551,49 @@ priv fn sim_validate_cmd(st: SimState, cmd: SimCmd) -> bool {
                 && sim_range_ok(dst_off, 0u64, st.buffers[di].desc.size)
                 && plane_fits(st.buffers[di].desc.size - dst_off, dst_bpr, row, height)
         }
-        .Dispatch { .. } | .Draw { .. } | .DrawIndexed { .. } => true
+        .FillBuffer { dst, offset, size, word: _ } => {
+            let .Some(di) = sim_find_buf(st, dst) else { return false }
+            (offset % 4u64) == 0u64 && (size % 4u64) == 0u64
+                && sim_range_ok(offset, size, st.buffers[di].desc.size)
+        }
+        .CopyTexture { src, dst, width, height, bpp } => {
+            if src == dst { return false }
+            let .Some(si) = sim_find_tex(st, src) else { return false }
+            let .Some(di) = sim_find_tex(st, dst) else { return false }
+            st.textures[si].desc.width == width && st.textures[si].desc.height == height
+                && st.textures[di].desc.width == width && st.textures[di].desc.height == height
+                && st.textures[si].desc.format.bytes_per_pixel() == bpp
+                && st.textures[di].desc.format.bytes_per_pixel() == bpp
+                && st.textures[si].desc.samples == st.textures[di].desc.samples
+        }
+        .Dispatch { .. } | .Draw { .. } | .DrawIndexed { .. } | .Barrier { .. } => true
+        .DispatchIndirect { indirect, offset } => {
+            let .Some(bi) = sim_find_buf(st, indirect) else { return false }
+            (offset % 4u64) == 0u64
+                && sim_range_ok(offset, DISPATCH_INDIRECT_BYTES, st.buffers[bi].desc.size)
+        }
+        .DrawIndirect { indirect, offset } => {
+            let .Some(bi) = sim_find_buf(st, indirect) else { return false }
+            (offset % 4u64) == 0u64
+                && sim_range_ok(offset, DRAW_INDIRECT_BYTES, st.buffers[bi].desc.size)
+        }
+        .DrawIndexedIndirect { indirect, offset } => {
+            let .Some(bi) = sim_find_buf(st, indirect) else { return false }
+            (offset % 4u64) == 0u64
+                && sim_range_ok(offset, DRAW_INDEXED_INDIRECT_BYTES, st.buffers[bi].desc.size)
+        }
+        .WriteTimestamp { query_set, index } => {
+            let .Some(qi) = sim_find_qset(st, query_set) else { return false }
+            index < st.query_sets[qi].count
+        }
+        .ResolveQuerySet { query_set, first, count, dst, dst_offset } => {
+            let .Some(qi) = sim_find_qset(st, query_set) else { return false }
+            let .Some(di) = sim_find_buf(st, dst) else { return false }
+            if count == 0u32 { return false }
+            if first.to_u64() + count.to_u64() > st.query_sets[qi].count.to_u64() { return false }
+            (dst_offset % 8u64) == 0u64
+                && sim_range_ok(dst_offset, count.to_u64() * 8u64, st.buffers[di].desc.size)
+        }
     }
 }
 
@@ -458,8 +624,45 @@ priv fn sim_apply_cmd(mut st: SimState, cmd: SimCmd) {
             let _ = copy_rows(mut st.buffers[di].data[dst_off..dst_len], dst_bpr, st.textures[ti].data.view_of(), row, row, height)
             st.ops.push(.CopyTexToBuf { src, dst, width, height })
         }
+        .FillBuffer { dst, offset, size, word } => {
+            let .Some(di) = sim_find_buf(st, dst) else { return }
+            let end = offset + size
+            let pos: u64 = offset
+            let len = st.buffers[di].data.len()
+            while pos < end {
+                std.bytes.store_u32_le_slice(mut st.buffers[di].data[0u64..len], pos, word)
+                pos += 4u64
+            }
+        }
+        .CopyTexture { src, dst, width: _, height: _, bpp: _ } => {
+            let .Some(si) = sim_find_tex(st, src) else { return }
+            let .Some(di) = sim_find_tex(st, dst) else { return }
+            let n = std.num.min<u64>(st.textures[si].data.len(), st.textures[di].data.len())
+            if n > 0u64 {
+                let tmp: Vec<u8> = std.slice.to_vec(st.textures[si].data.view_of()[0u64..n])
+                let _ = std.slice.copy_bytes(mut st.textures[di].data[0u64..n], tmp.view_of())
+            }
+        }
         .Dispatch { x, y, z } => st.ops.push(.Dispatch { x, y, z })
         .Draw { vertices, instances } => st.ops.push(.Draw { vertices, instances })
         .DrawIndexed { indices, instances } => st.ops.push(.DrawIndexed { indices, instances })
+        .DispatchIndirect { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } | .Barrier { .. } => {}
+        .WriteTimestamp { query_set, index } => {
+            let .Some(qi) = sim_find_qset(st, query_set) else { return }
+            st.sim_clock_ns += 1000u64
+            st.query_sets[qi].values[index.to_u64()] = st.sim_clock_ns
+        }
+        .ResolveQuerySet { query_set, first, count, dst, dst_offset } => {
+            let .Some(qi) = sim_find_qset(st, query_set) else { return }
+            let .Some(di) = sim_find_buf(st, dst) else { return }
+            let len = st.buffers[di].data.len()
+            let k: u32 = 0u32
+            while k < count {
+                let idx = (first + k).to_u64()
+                let v = st.query_sets[qi].values[idx]
+                std.bytes.store_u64_le_slice(mut st.buffers[di].data[0u64..len], dst_offset + k.to_u64() * 8u64, v)
+                k += 1u32
+            }
+        }
     }
 }
