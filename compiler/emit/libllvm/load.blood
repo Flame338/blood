@@ -310,9 +310,7 @@ pub fn libllvm_load() -> Llvm needs { std.os.Libc } fails { LlvmFault } {
 }
 
 /// Per-target initializer suffixes (`LLVMInitialize<Arch><Part>`) shared with the ELF64 probe.
-priv const LIBLLVM_TARGET_INIT_PARTS: Vec<str> = [
-    "TargetInfo", "Target", "TargetMC", "AsmPrinter", "AsmParser",
-]
+priv const LIBLLVM_TARGET_INIT_PARTS: [str; 5] = ["TargetInfo", "Target", "TargetMC", "AsmPrinter", "AsmParser"]
 
 /// Registers all five LLVM target entry points (`TargetInfo`, `Target`, `TargetMC`, `AsmPrinter`,
 /// `AsmParser`) for `triple`'s architecture once per process, tracked by an atomic bitmask + init
@@ -358,197 +356,33 @@ priv fn libllvm_ensure_target(l: Llvm, triple: str) fails { LlvmFault } {
     if fault is Option.Some(err) { fail err }
 }
 
-priv const LIBLLVM_DT_SYMTAB: i64 = 6
-priv const LIBLLVM_DT_SYMENT: i64 = 11
-priv const LIBLLVM_DT_GNU_HASH: i64 = 0x6FFF_FEF5
-priv const LIBLLVM_DT_VERSYM: i64 = 0x6FFF_FFF0
-priv const LIBLLVM_ELF_MAX_DYN_BYTES: u64 = 65536u64
-priv const LIBLLVM_ELF_MAX_CHAIN: u64 = 4096u64
-priv const LIBLLVM_ELF_VERSYM_HIDDEN: u16 = 0x8000u16
-
-/// Validated file-backed byte range `[off..off + len)` inside an open ELF64 image.
-@derive(Copy)
-priv struct LibllvmElfSpan { priv off: u64, priv len: u64 }
-
-/// Bounded `DT_GNU_HASH` lookup tables resolved from `PT_DYNAMIC` through `PT_LOAD`.
-priv struct LibllvmElfGnu {
-    priv symtab: LibllvmElfSpan
-    priv strtab: LibllvmElfSpan
-    priv gnu: LibllvmElfSpan
-    priv versym: Option<LibllvmElfSpan>
-    priv buckets_off: u64
-    priv nbuckets: u64
-    priv symoffset: u64
-}
-
-/// Reads exactly `dst.len()` bytes at `span.off + rel`, retrying short reads and failing closed.
-priv fn libllvm_elf_pread(fd: std.os.BorrowedFd, span: LibllvmElfSpan, rel: u64, mut dst: [u8]) -> bool needs { std.os.Libc } {
-    let want = dst.len()
-    if rel > span.len || want > span.len - rel || rel > std.u64.MAX - span.off { return false }
-    let base = span.off + rel
-    let got: u64 = 0u64
-    while got < want {
-        let n = try { fd.pread(mut dst[got..want], base + got)? } catch { std.os.Errno { .. } => return false }
-        if n == 0u64 || n > want - got { return false }
-        got += n
-    }
-    true
-}
-
-priv fn libllvm_elf_read_vec(fd: std.os.BorrowedFd, span: LibllvmElfSpan, rel: u64, want: u64) -> Option<Vec<u8>> needs { std.os.Libc } {
-    if rel > span.len || want > span.len - rel { return .None }
-    let buf: Vec<u8> = Vec.with_capacity(want)
-    binfmt.push_zeros(mut buf, want)
-    if !libllvm_elf_pread(fd, span, rel, mut buf[0u64..want]) { return .None }
-    .Some(buf)
-}
-
-priv fn libllvm_elf_set_once(mut slot: Option<u64>, val: u64) -> bool {
-    if slot is .Some { return false }
-    slot = .Some(val)
-    true
-}
-
-/// Maps `vaddr` to the remaining file-backed span of the unique `PT_LOAD` segment containing it.
-priv fn libllvm_elf_vaddr_span(loads: [binfmt.Phdr], vaddr: u64) -> Option<LibllvmElfSpan> {
-    let found: Option<LibllvmElfSpan> = .None
-    for ph in loads {
-        if vaddr >= ph.p_vaddr && vaddr - ph.p_vaddr < ph.p_filesz {
-            if found is .Some { return .None }
-            let delta = vaddr - ph.p_vaddr
-            found = .Some(LibllvmElfSpan { off: ph.p_offset + delta, len: ph.p_filesz - delta })
-        }
-    }
-    found
-}
-
-/// Parses an ELF64 `ET_DYN` image's `PT_LOAD`, `PT_DYNAMIC`, and `DT_GNU_HASH` header.
-priv fn libllvm_elf_parse_gnu(fd: std.os.BorrowedFd, file_len: u64) -> Option<LibllvmElfGnu> needs { std.os.Libc } {
-    let file = LibllvmElfSpan { off: 0u64, len: file_len }
-    let head: [u8; 64] = [0u8; 64]
-    if !libllvm_elf_pread(fd, file, 0u64, mut head[0u64..64u64]) { return .None }
-    let (e_phoff, phnum) = tool_elf64_phdr_span(file_len, head[0u64..64u64])?
-    if binfmt.u16_le(head[0u64..64u64], 16u64)? != binfmt.ET_DYN { return .None }
-    let ph_raw = libllvm_elf_read_vec(fd, file, e_phoff, phnum * 56u64)?
-    let loads: Vec<binfmt.Phdr> = []
-    let dyn_ph: Option<binfmt.Phdr> = .None
-    for i in 0u64..phnum {
-        let ph = binfmt.read_phdr(ph_raw.view_of(), i * 56u64)?
-        if ph.p_type == binfmt.PT_LOAD {
-            if ph.p_offset > file_len || ph.p_filesz > file_len - ph.p_offset { return .None }
-            if ph.p_filesz > 0u64 { loads.push(ph) }
-        } else if ph.p_type == binfmt.PT_DYNAMIC {
-            if dyn_ph is .Some { return .None }
-            dyn_ph = .Some(ph)
-        }
-    }
-    let dp = dyn_ph?
-    if dp.p_filesz < 16u64 || dp.p_filesz > LIBLLVM_ELF_MAX_DYN_BYTES || dp.p_filesz % 16u64 != 0u64 || dp.p_memsz < dp.p_filesz {
-        return .None
-    }
-    let table_raw = libllvm_elf_read_vec(fd, file, dp.p_offset, dp.p_filesz)?
-    let table = table_raw.view_of()
-    let (str_va, strsz, sym_va, syment, gnu_va, ver_va): (Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>) = (.None, .None, .None, .None, .None, .None)
-    let saw_null = false
-    let i: u64 = 0u64
-    while i + 16u64 <= table.len() {
-        let tag = binfmt.u64_le(table, i)?.to_i64()
-        let val = binfmt.u64_le(table, i + 8u64)?
-        if tag == 0 { saw_null = true; break }
-        let ok = if tag == binfmt.DT_STRTAB { libllvm_elf_set_once(mut str_va, val) }
-            else if tag == binfmt.DT_STRSZ { libllvm_elf_set_once(mut strsz, val) }
-            else if tag == LIBLLVM_DT_SYMTAB { libllvm_elf_set_once(mut sym_va, val) }
-            else if tag == LIBLLVM_DT_SYMENT { libllvm_elf_set_once(mut syment, val) }
-            else if tag == LIBLLVM_DT_GNU_HASH { libllvm_elf_set_once(mut gnu_va, val) }
-            else if tag == LIBLLVM_DT_VERSYM { libllvm_elf_set_once(mut ver_va, val) }
-            else { true }
-        if !ok { return .None }
-        i += 16u64
-    }
-    if !saw_null || syment? != compiler.ELF_SYM_BYTES { return .None }
-    let lv = loads.view_of()
-    let symtab = libllvm_elf_vaddr_span(lv, sym_va?)?
-    let str_raw = libllvm_elf_vaddr_span(lv, str_va?)?
-    let sz = strsz?
-    if sz > str_raw.len { return .None }
-    let gnu = libllvm_elf_vaddr_span(lv, gnu_va?)?
-    let versym: Option<LibllvmElfSpan> = if ver_va is .Some(va) { .Some(libllvm_elf_vaddr_span(lv, va)?) } else { .None }
-    let hdr: [u8; 16] = [0u8; 16]
-    if !libllvm_elf_pread(fd, gnu, 0u64, mut hdr[0u64..16u64]) { return .None }
-    let nbuckets = binfmt.u32_le(hdr[0u64..16u64], 0u64)?.to_u64()
-    let symoffset = binfmt.u32_le(hdr[0u64..16u64], 4u64)?.to_u64()
-    let bloom_size = binfmt.u32_le(hdr[0u64..16u64], 8u64)?.to_u64()
-    if nbuckets == 0u64 || bloom_size == 0u64 || (bloom_size & (bloom_size - 1u64)) != 0u64 { return .None }
-    let buckets_off = 16u64 + bloom_size * 8u64
-    if buckets_off + nbuckets * 4u64 > gnu.len { return .None }
-    .Some(LibllvmElfGnu { symtab, strtab: LibllvmElfSpan { off: str_raw.off, len: sz }, gnu, versym, buckets_off, nbuckets, symoffset })
-}
-
-/// Whether `idx` is a defined, default-version, `GLOBAL`/`WEAK`, `DEFAULT`/`PROTECTED` export.
-priv fn libllvm_elf_sym_matches(fd: std.os.BorrowedFd, g: LibllvmElfGnu, idx: u64, name: str) -> bool needs { std.os.Libc } {
-    if name.len() >= 64u64 || idx >= g.symtab.len / compiler.ELF_SYM_BYTES { return false }
-    let sym: [u8; 24] = [0u8; 24]
-    if !libllvm_elf_pread(fd, g.symtab, idx * compiler.ELF_SYM_BYTES, mut sym[0u64..24u64]) { return false }
-    let bind = sym[4] >> 4u8
-    let vis = sym[5] & 3u8
-    if (bind != compiler.STB_GLOBAL && bind != 2u8) || (vis != 0u8 && vis != 3u8) { return false }
-    if (binfmt.u16_le(sym[0u64..24u64], 6u64) ?? 0u16) == 0u16 { return false }
-    if g.versym is .Some(vs) {
-        let vb: [u8; 2] = [0u8; 2]
-        if idx >= vs.len / 2u64 || !libllvm_elf_pread(fd, vs, idx * 2u64, mut vb[0u64..2u64]) { return false }
-        let ver = binfmt.u16_le(vb[0u64..2u64], 0u64) ?? 0u16
-        if ver == 0u16 || (ver & LIBLLVM_ELF_VERSYM_HIDDEN) != 0u16 { return false }
-    }
-    let st_name = binfmt.u32_le(sym[0u64..24u64], 0u64) ?? return false
-    let nbuf: [u8; 64] = [0u8; 64]
-    let want = name.len() + 1u64
-    if !libllvm_elf_pread(fd, g.strtab, st_name.to_u64(), mut nbuf[0u64..want]) || nbuf[name.len()] != 0u8 { return false }
-    for i in 0u64..name.len() {
-        if nbuf[i] != name.byte(i) { return false }
-    }
-    true
-}
-
-/// Probes `DT_GNU_HASH` directly from the bucket (skipping the advisory bloom filter saves a
-/// `pread` on every hit while preserving exact bucket/chain membership).
-priv fn libllvm_elf_gnu_has(fd: std.os.BorrowedFd, g: LibllvmElfGnu, name: str) -> bool needs { std.os.Libc } {
-    let h64: u64 = 5381u64
-    for i in 0u64..name.len() { h64 = (h64 * 33u64 + name.byte(i).to_u64()) & 0xFFFF_FFFFu64 }
-    let h = h64.to_u32()
-    let chains_off = g.buckets_off + g.nbuckets * 4u64
-    let u4: [u8; 4] = [0u8; 4]
-    if !libllvm_elf_pread(fd, g.gnu, g.buckets_off + (h64 % g.nbuckets) * 4u64, mut u4[0u64..4u64]) { return false }
-    let idx = (binfmt.u32_le(u4[0u64..4u64], 0u64) ?? return false).to_u64()
-    if idx == 0u64 || idx < g.symoffset { return false }
-    let max_chains = (g.gnu.len - chains_off) / 4u64
-    let steps: u64 = 0u64
-    while steps < LIBLLVM_ELF_MAX_CHAIN && idx - g.symoffset < max_chains {
-        if !libllvm_elf_pread(fd, g.gnu, chains_off + (idx - g.symoffset) * 4u64, mut u4[0u64..4u64]) { return false }
-        let ch = binfmt.u32_le(u4[0u64..4u64], 0u64) ?? return false
-        if (ch | 1u32) == (h | 1u32) && libllvm_elf_sym_matches(fd, g, idx, name) { return true }
-        if (ch & 1u32) != 0u32 { return false }
-        idx += 1u64
-        steps += 1u64
-    }
-    false
-}
-
-/// Whether the ELF64 shared library at `path` directly exports all five
-/// [[LIBLLVM_TARGET_INIT_PARTS]] initializers for `arch` via `DT_GNU_HASH`, using bounded `pread`
-/// reads without `dlopen`. Fails closed (`false`) on missing `DT_GNU_HASH`, malformed, unreadable,
-/// or concurrently mutated files so automatic callers fall back cleanly to `clang`.
-priv fn libllvm_elf_exports_arch(path: str, arch: compiler.TargetArch) -> bool needs { std.os.Libc } {
+/// Whether `path` (ELF64 `ET_DYN`) exports all [[LIBLLVM_TARGET_INIT_PARTS]] for every arch in
+/// `arches`, via read-only `mmap` and [[binfmt.exports_dynamic_symbols]] without `dlopen` (faults
+/// only touched pages; assumes atomic replacement rather than in-place truncation, like `dlopen`).
+/// Re-checks `fstat` generation and fails closed on unreadable, malformed, or mutated files.
+priv fn libllvm_elf_exports_arches(path: str, arches: [compiler.TargetArch]) -> bool needs { std.os.Libc } {
     let fd: std.os.Fd = try { std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)? } catch { std.os.Errno { .. } => return false }
     defer { std.os.close_quiet(move fd) }
     let st: std.sys.CStat = try { fd.fstat()? } catch { std.os.Errno { .. } => return false }
     let generation = tool_generation(st)
     if !(std.sys.stat_meta(st).kind is std.sys.FileKind.File) || generation.len < 64u64 { return false }
-    let bfd = fd.borrow()
-    let .Some(g) = libllvm_elf_parse_gnu(bfd, generation.len) else { return false }
-    let arch_name = libllvm_arch_name(arch)
-    for part in LIBLLVM_TARGET_INIT_PARTS {
-        if !libllvm_elf_gnu_has(bfd, g, "LLVMInitialize$arch_name$part") { return false }
+    let map: std.ReadMap = try { std.os.mmap_ro_fd(fd.borrow(), generation.len)? } catch { std.os.Errno { .. } => return false }
+    let names: Vec<str> = Vec.with_capacity(arches.len() * 5u64)
+    for arch in arches {
+        let arch_name = libllvm_arch_name(arch)
+        for part in LIBLLVM_TARGET_INIT_PARTS { names.push("LLVMInitialize$arch_name$part") }
     }
+    let ok = {
+        let bytes = map.view_of()
+        match binfmt.parse_elf64(bytes) {
+            .Some(file) => file.ehdr.e_type == binfmt.ET_DYN
+                && file.ehdr.e_version == 1u32
+                && (binfmt.exports_dynamic_symbols(bytes, file, names.view_of()) ?? false)
+            .None => false
+        }
+    }
+    let _ = try std.ReadMap.close(move map)
+    if !ok { return false }
     let after: std.sys.CStat = try { fd.fstat()? } catch { std.os.Errno { .. } => return false }
     generation == tool_generation(after)
 }
