@@ -1370,7 +1370,7 @@ test "QuerySession.member_refusal_causes fails closed on specialized, tainted ri
             assert cs.member_refusal_causes([id_ts], [id_s]) == [.Incomplete]
 
             // Now give `id_s` an unspecialized `.Check` rejection so calls pass the entry gate and
-            // exercise `refusal_product_matches_cause` directly (specialized and non-`Check|Access`
+            // exercise `refusal_product_causes` directly (specialized and non-`Check|Access|Bake`
             // guards), plus a positive `.Refused` baseline.
             let p_s_check = pr_product(72, .Check)
             cs.reader.wave.computed.insert(
@@ -1449,7 +1449,8 @@ test "QuerySession.member_refusal_causes fails closed on specialized, tainted ri
             cs.reader.wave.computed.insert(pr_product(76, .Instance), [blood_core.Output { facet: .Calls, answer: .Ready(blood_core.packed(empty_calls)) }])
             assert cs.member_refusal_causes([id_t], [id_c]) == [.Refused([0])]
 
-            // Incomplete `.Calls` cone is memoized on `incomplete_insts` (and ancestors) without poisoning siblings.
+            // Incomplete `.Calls` cone is memoized on `inst_memo` (and ancestors) without
+            // poisoning siblings.
             let p_t1 = pr_product(80, .Instance)
             let p_shared = pr_product(81, .Instance)
             let id_shared = blood_core.DefId { hi: 7, lo: 81 }
@@ -1838,6 +1839,52 @@ test "QuerySession.member_refusal_causes attributes multi-cause cones and fails 
             assert got[9] == .Refused([0, 1])
             assert got[10] == .Refused([0])
             assert got[11] == .Incomplete
+            // Overlapping multi-cause branches fail closed; duplicate singletons stay attributed.
+            let t_ov = blood_core.DefId { hi: 9, lo: 23 }
+            let t_live_ov = blood_core.DefId { hi: 9, lo: 24 }
+            let t_dup = blood_core.DefId { hi: 9, lo: 25 }
+            insert_blocked_instance(mut cs, t_ov, [
+                member_product(t1, .Instance), member_product(t12, .Instance),
+            ])
+            insert_test_instance(mut cs, t_live_ov, [UnitCall.root(h1), UnitCall.root(t12)], .None)
+            insert_blocked_instance(mut cs, t_dup, [
+                member_product(t1, .Instance), p_h1, p_h2,
+            ])
+            assert cs.member_refusal_causes([t_ov, t_live_ov, t_dup], [h1, h2])
+                == [.Incomplete, .Incomplete, .Refused([0, 1])]
+            // Foreign `.Check` on `.Access` and blocked `.Behavior` fail closed in multi-cause
+            // waves (keeping single-cause `[h1]` and same-subject `h1.Access -> h1.Check` intact).
+            let blk = blood_core.Output { facet: .Diagnostics, answer: .Blocked([1]) }
+            let t_fc = blood_core.DefId { hi: 9, lo: 26 }
+            let t_fc2 = blood_core.DefId { hi: 9, lo: 27 }
+            let t_beh = blood_core.DefId { hi: 9, lo: 28 }
+            let t_own = blood_core.DefId { hi: 9, lo: 29 }
+            let fc_cases: Vec<(blood_core.DefId, blood_core.Product, Vec<blood_core.Product>)> = [
+                (t_fc, member_product(t_fc, .Access), [p_h1]),
+                (t_fc2, member_product(t_fc2, .Access), [p_h1, p_unk]),
+                (t_own, member_product(h1, .Access), [p_h1]),
+                (t_beh, member_product(t_beh, .Behavior), [p_h1]),
+            ]
+            for (tid, bp, bdeps) in move fc_cases {
+                cs.reader.wave.computed.insert(bp, [blk.clone()])
+                let _ = cs.reader.wave.refusal.verified.insert(bp)
+                cs.reader.wave.refusal.deps.insert(bp, bdeps)
+                insert_blocked_instance(mut cs, tid, [bp])
+            }
+            assert cs.member_refusal_causes([t_fc, t_fc2, t_own, t_beh], [h1, h_unk])
+                == [.Incomplete, .Incomplete, .Refused([0]), .Incomplete]
+            assert cs.member_refusal_causes([t_fc], [h1]) == [.Refused([0])]
+            // Equal 3-cause `.Live` diamond fails closed (`ReachRefusal.join` caps at `k <= 2`).
+            let t123 = blood_core.DefId { hi: 9, lo: 60 }
+            let d_l = blood_core.DefId { hi: 9, lo: 61 }
+            let d_r = blood_core.DefId { hi: 9, lo: 62 }
+            let d_top = blood_core.DefId { hi: 9, lo: 63 }
+            insert_blocked_instance(mut cs, t123, [p_h1, p_h2, p_unk])
+            insert_test_instance(mut cs, d_l, [UnitCall.root(t123)], .None)
+            insert_test_instance(mut cs, d_r, [UnitCall.root(t123)], .None)
+            insert_test_instance(mut cs, d_top, [UnitCall.root(d_l), UnitCall.root(d_r)], .None)
+            assert cs.member_refusal_causes([t123, d_top], [h1, h2, h_unk])
+                == [.Refused([0, 1, 2]), .Incomplete]
             // Single-cause parity (t12 fails closed when only h1 is passed).
             assert cs.member_refusal_causes([t1, t12, tok], [h1])
                 == [.Refused([0]), .Incomplete, .Clean]
@@ -1860,10 +1907,64 @@ test "QuerySession.member_refusal_causes attributes multi-cause cones and fails 
             insert_test_instance(mut cs, ba, [UnitCall.root(bb)], .Some([as_lineage(k2)]))
             insert_test_instance(mut cs, bb, [UnitCall.root(ba)], .Some([as_lineage(k1)]))
             cs.reader.wave.computed.insert(member_product(ba, .Unit), [ublk.clone()])
-            cs.reader.wave.computed.insert(member_product(bb, .Unit), [ublk])
+            cs.reader.wave.computed.insert(member_product(bb, .Unit), [ublk.clone()])
             let bgot = cs.member_refusal_causes([ba, bb], [k1, k2])
             assert bgot[0] == .Refused([0, 1])
             assert bgot[1] == .Refused([0, 1])
+
+            // Single `.Unit` or dependent `.Bake` hitting multiple `.Bake` causes fails closed.
+            let b_both = blood_core.DefId { hi: 9, lo: 34 }
+            insert_test_instance(mut cs, b_both, [], .Some([as_lineage(k1), as_lineage(k2)]))
+            cs.reader.wave.computed.insert(member_product(b_both, .Unit), [ublk.clone()])
+            assert cs.member_refusal_causes([b_both], [k1, k2]) == [.Incomplete]
+            let _ = cs.reader.wave.refusal.verified.insert(member_product(b_both, .Unit))
+            cs.reader.wave.refusal.deps.insert(
+                member_product(b_both, .Unit), [member_product(k1, .Bake)],
+            )
+            assert cs.member_refusal_causes([b_both], [k1, k2]) == [.Incomplete]
+
+            let k_dep1 = blood_core.DefId { hi: 9, lo: 35 }
+            let k_dep2 = blood_core.DefId { hi: 9, lo: 36 }
+            let b_dep1 = blood_core.DefId { hi: 9, lo: 37 }
+            let b_dep2 = blood_core.DefId { hi: 9, lo: 38 }
+            let p_kd1 = member_product(k_dep1, .Bake)
+            let p_kd2 = member_product(k_dep2, .Bake)
+            cs.reader.wave.computed.insert(p_kd1, [ublk.clone()])
+            cs.reader.wave.computed.insert(p_kd2, [ublk.clone()])
+            let _ = cs.reader.wave.refusal.verified.insert(p_kd1)
+            let _ = cs.reader.wave.refusal.verified.insert(p_kd2)
+            cs.reader.wave.refusal.deps.insert(p_kd1, [member_product(k1, .Bake)])
+            cs.reader.wave.refusal.deps.insert(
+                p_kd2, [member_product(k1, .Bake), member_product(k2, .Bake)],
+            )
+            insert_test_instance(mut cs, b_dep1, [], .Some([as_lineage(k_dep1)]))
+            insert_test_instance(mut cs, b_dep2, [], .Some([as_lineage(k_dep2)]))
+            cs.reader.wave.computed.insert(member_product(b_dep1, .Unit), [ublk.clone()])
+            cs.reader.wave.computed.insert(member_product(b_dep2, .Unit), [ublk.clone()])
+            assert cs.member_refusal_causes([b_dep1, b_dep2], [k1, k2])
+                == [.Refused([0]), .Incomplete]
+
+            // Ascending multi-`.Bake` chain and `.Bake`+`.Live` collision flooding ancestors.
+            let uok = blood_core.Output { facet: .DevRow, answer: .Ready([]) }
+            let bk1 = blood_core.DefId { hi: 9, lo: 50 }
+            let bk2 = blood_core.DefId { hi: 9, lo: 51 }
+            let bmid = blood_core.DefId { hi: 9, lo: 52 }
+            let btop = blood_core.DefId { hi: 9, lo: 53 }
+            let lmid = blood_core.DefId { hi: 9, lo: 54 }
+            let lanc = blood_core.DefId { hi: 9, lo: 55 }
+            insert_test_instance(mut cs, bk1, [], .Some([as_lineage(k1)]))
+            insert_test_instance(mut cs, bk2, [], .Some([as_lineage(k2)]))
+            insert_test_instance(mut cs, bmid, [UnitCall.root(bk2), UnitCall.root(bk1)], .None)
+            insert_test_instance(mut cs, btop, [UnitCall.root(bmid)], .None)
+            insert_test_instance(mut cs, lmid, [UnitCall.root(bk2), UnitCall.root(h1)], .None)
+            insert_test_instance(mut cs, lanc, [UnitCall.root(lmid)], .None)
+            cs.reader.wave.computed.insert(member_product(bk1, .Unit), [ublk.clone()])
+            cs.reader.wave.computed.insert(member_product(bk2, .Unit), [ublk])
+            for uid in [bmid, btop, lmid, lanc] {
+                cs.reader.wave.computed.insert(member_product(uid, .Unit), [uok.clone()])
+            }
+            assert cs.member_refusal_causes([lanc, lmid, btop], [k1, k2, h1])
+                == [.Incomplete, .Incomplete, .Refused([0, 1])]
 
             // Specialized/invalid 2nd cause still lets t1 attribute while t_spec fails closed.
             let h_spec = blood_core.DefId { hi: 9, lo: 40 }

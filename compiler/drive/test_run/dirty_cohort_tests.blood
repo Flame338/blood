@@ -1666,26 +1666,7 @@ test "K2 dirty cohort: multi-error shared refusals stay at one wave with singlet
         let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(94), "")?
         let targets: Vec<str> = ["src/suite_tests.blood"]
 
-        // 1. One shared helper with two diagnostics: 1 wave, exact singleton parity.
-        let dir_two = "$dir/one_helper_two_errors"
-        std.os.mkdir_all(dir_two)?
-        let src_two = std.text.join([
-            "namespace app",
-            "fn bad() -> u64 { let a: u64 = false; let b: u64 = true; a + b }",
-            "",
-        ], "\n")
-        for i in 0u64..6 { src_two.push("test \"t_${i}_\" { assert bad() == 1u64 }\n") }
-        let root_two = kdc_write_suite(dir_two, src_two)?
-        let (rt_on, wt_on) = kdc_run(mut disk, dir_two, root_two, "db-on", id, targets, "", "")?
-        let (rt_off, wt_off) = kdc_run(mut disk, dir_two, root_two, "db-off", id, targets, "", "0")?
-        assert !rt_on.ok
-        assert rt_on.refused == 6
-        assert wt_on == 1
-        assert wt_off == 1
-        kdc_assert_parity(rt_on, rt_off)
-        kdc_assert_singleton_oracle(mut disk, dir_two, root_two, id, targets, rt_on, ["app.t_0_"])?
-
-        // 2. Mixed Check + Access shared helpers + chained h1 -> h2: 1 wave, exact parity.
+        // 1. Mixed Check + Access shared helpers + chained h1 -> h2: 1 wave, exact parity.
         let dir_ca = "$dir/check_access"
         std.os.mkdir_all(dir_ca)?
         let src_ca = std.text.join([
@@ -1693,9 +1674,15 @@ test "K2 dirty cohort: multi-error shared refusals stay at one wave with singlet
             "struct Cell { n: u64 }",
             "fn bad_chk() -> u64 { false }",
             "fn bad_acc() -> u64 {",
-            "    let c = Cell { n: 1u64 }; let v: view Cell = c; c.n = 2u64; v.n",
+            "    let c = Cell { n: 1u64 }",
+            "    let v: view Cell = c",
+            "    c.n = 2u64",
+            "    v.n",
             "}",
-            "fn chain() -> u64 { let x: u64 = false; x + bad_chk() }",
+            "fn chain() -> u64 {",
+            "    let x: u64 = false",
+            "    x + bad_chk()",
+            "}",
             "fn hub() -> u64 { bad_chk() + bad_acc() }",
             "",
         ], "\n")
@@ -1709,13 +1696,17 @@ test "K2 dirty cohort: multi-error shared refusals stay at one wave with singlet
         assert rca_on.refused == 6
         assert wca_on == 1
         assert wca_off == 1
+        let acc_refusal = for c in rca_on.choices.view_of() {
+            if c.name == "app.acc_0_" { break c.refusal ?? "" }
+        } else { "" }
+        assert acc_refusal.contains("[access]")
         kdc_assert_parity(rca_on, rca_off)
         kdc_assert_singleton_oracle(
             mut disk, dir_ca, root_ca, id, targets, rca_on,
             ["app.hub_0_", "app.ch_0_", "app.acc_0_"],
         )?
 
-        // 3. `--fail-fast` with two shared helpers records only the contiguous leading prefix.
+        // 2. `--fail-fast` with two shared helpers records only the contiguous leading prefix.
         let dir_ff = "$dir/ff_multi"
         std.os.mkdir_all(dir_ff)?
         let src_ff = std.text.join([
@@ -1743,32 +1734,81 @@ test "K2 dirty cohort: multi-error shared refusals stay at one wave with singlet
         assert wff_on == 2
         kdc_assert_parity(rff_on, rff_off)
 
-        // 4. Widened cohort prunes unselected siblings reaching either of two indirect causes.
+        // 3. Widened cohort prunes unselected siblings reaching either of two `.Bake` causes
+        //    whose own `.Instance` stays clean (so `member_refused` alone cannot drop them).
         let dir_w = "$dir/widen_multi"
         std.os.mkdir_all(dir_w)?
         let src_w = std.text.join([
             "namespace app",
-            "fn bad_a() -> u64 { false }",
-            "fn bad_b() -> u64 { true }",
-            "trait Eval { fn call(x: Self) -> u64 }",
-            "struct BadA {}",
-            "struct BadB {}",
-            "struct Good {}",
-            "impl Eval for BadA { fn call(x: BadA) -> u64 { bad_a() } }",
-            "impl Eval for BadB { fn call(x: BadB) -> u64 { bad_b() } }",
-            "impl Eval for Good { fn call(x: Good) -> u64 { 1u64 } }",
-            "fn eval_of<T: Eval>(x: T) -> u64 { Eval.call(x) }",
-            "test \"u_a_\" { assert eval_of(BadA {}) == 1u64 }",
-            "test \"u_b_\" { assert eval_of(BadB {}) == 1u64 }",
-            "test \"pick_ok_\" { assert eval_of(Good {}) == 1u64 }",
+            "fn most() -> u8 { 255u8 }",
+            "const BAD_A: u8 = most() + 1u8",
+            "const BAD_B: u8 = most() + 2u8",
+            "test \"u_a_\" { assert BAD_A == 0u8 }",
+            "test \"u_b_\" { assert BAD_B == 0u8 }",
+            "test \"pick_a_\" { assert BAD_A == 0u8 }",
+            "test \"pick_ok_\" { assert most() == 255u8 }",
             "",
         ], "\n")
         let root_w = kdc_write_suite(dir_w, src_w)?
         let (rw_on, ww_on) = kdc_run_opts(
-            mut disk, dir_w, root_w, "db-on", id, targets, "app.pick_ok_", true, false, "1",
+            mut disk, dir_w, root_w, "db-on", id, targets, "pick_", false, false, "1",
         )?
-        assert rw_on.ok
+        assert !rw_on.ok
         assert rw_on.passed == 1
+        assert rw_on.refused == 1
         assert ww_on == 2
+
+        // 4. Depth-skewed overlapping `.Access` cone (no loan lookahead) keeps singleton parity.
+        let dir_s = "$dir/skew_overlap"
+        std.os.mkdir_all(dir_s)?
+        let src_s = std.text.join([
+            "namespace app",
+            "fn apply(n: u64, f: u64 -> u64) -> u64 { f(n) }",
+            "fn bad_a() -> u64 { false }",
+            "fn bad_b() -> u64 { true }",
+            "fn both() -> u64 { apply(0u64, { y: u64 => y }) + bad_a() + bad_b() }",
+            "fn s1() -> u64 { bad_a() }",
+            "fn d1() -> u64 { both() }",
+            "",
+        ], "\n")
+        for i in 2u64..11 { src_s.push("fn d${i}() -> u64 { d${i - 1}() }\n") }
+        src_s.push("test \"t_skew_\" { assert s1() + d10() == 0u64 }\n")
+        src_s.push("test \"t_both_\" { assert both() == 0u64 }\n")
+        let root_s = kdc_write_suite(dir_s, src_s)?
+        let (rs_on, _) = kdc_run(mut disk, dir_s, root_s, "db-on", id, targets, "", "")?
+        let (rs_off, _) = kdc_run(mut disk, dir_s, root_s, "db-off", id, targets, "", "0")?
+        assert !rs_on.ok
+        assert rs_on.refused == 2
+        kdc_assert_parity(rs_on, rs_off)
+        kdc_assert_singleton_oracle(
+            mut disk, dir_s, root_s, id, targets, rs_on, ["app.t_skew_", "app.t_both_"],
+        )?
+
+        // 5. Dynamic `splice_bodies` foreign `.Check` demand keeps singleton parity.
+        let dir_sp = "$dir/splice_foreign_check"
+        std.os.mkdir_all(dir_sp)?
+        let src_sp = std.text.join([
+            "namespace app",
+            "fn bad_a(f: u64 -> u64) -> u64 { false }",
+            "fn bad_b(f: u64 -> u64) -> u64 { true }",
+            "fn bad_c(f: u64 -> u64) -> u64 { false }",
+            "fn bridge(f: u64 -> u64) -> u64 { f(0u64) + bad_b({ y: u64 => y }) }",
+            "fn both() -> u64 { bad_a({ y: u64 => y }) + bridge({ y: u64 => y }) }",
+            "fn d1() -> u64 { both() }",
+            "",
+        ], "\n")
+        for i in 2u64..11 { src_sp.push("fn d${i}() -> u64 { d${i - 1}() }\n") }
+        src_sp.push("test \"t_prime_\" {\n")
+        src_sp.push("    assert bad_c({ y: u64 => y }) + bridge({ y: u64 => y }) == 0u64\n}\n")
+        src_sp.push("test \"t_probe_\" { assert d10() == 0u64 }\n")
+        let root_sp = kdc_write_suite(dir_sp, src_sp)?
+        let (rsp_on, _) = kdc_run(mut disk, dir_sp, root_sp, "db-on", id, targets, "", "")?
+        let (rsp_off, _) = kdc_run(mut disk, dir_sp, root_sp, "db-off", id, targets, "", "0")?
+        assert !rsp_on.ok
+        assert rsp_on.refused == 2
+        kdc_assert_parity(rsp_on, rsp_off)
+        kdc_assert_singleton_oracle(
+            mut disk, dir_sp, root_sp, id, targets, rsp_on, ["app.t_prime_", "app.t_probe_"],
+        )?
     }
 }

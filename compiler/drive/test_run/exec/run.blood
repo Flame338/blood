@@ -999,10 +999,6 @@ fn k2_has_group_reported_issue(issues: [blood.query.QueryIssue]) -> bool {
     false
 }
 
-/// Exclusive upper bound matching `std.Map`'s `MAP_MAX_LOAD` (strictly below `std.u32.MAX`),
-/// matching `QuerySession.member_refusal_causes` so `cause_index` cannot trap on growth.
-priv const K2_REFUSAL_MAX_CAUSES: u64 = 0xE000_0000
-
 /// Structured attribution returned by `k2_record_wave_refusals`.
 priv struct K2WaveRefusals {
     /// Choice indices from `picks` whose refusal was written into `r.choices`.
@@ -1050,10 +1046,11 @@ priv fn k2_record_wave_refusals(
     if reported.len() == 0 { return K2WaveRefusals {} }
     let cause_index = Map.new<blood_core.DefId, u32>()
     let cause_ids: Vec<blood_core.DefId> = []
-    let issue_cause = Vec.with_capacity<u32>(reported.len())
+    let cause_issues: Vec<Vec<u64>> = []
     let all_direct_roots = true
     let all_direct_stages = true
-    for issue in reported.view_of() {
+    for i in 0..reported.len() {
+        let .Some(issue) = reported.get_view(i) else { continue }
         if issue.blocked { return K2WaveRefusals {} }
         let .Some(id) = issue.member_id() else { return K2WaveRefusals {} }
         let fault = blood_core.unpacked<blood.drive_core.Fault>(issue.fault.view_of())
@@ -1063,17 +1060,15 @@ priv fn k2_record_wave_refusals(
         if !is_shared_stage { return K2WaveRefusals {} }
         if !is_direct_stage { all_direct_stages = false }
         if !root_info.contains(id) { all_direct_roots = false }
-        let ci = match cause_index.get_cloned(id) {
-            .Some(existing) => existing
+        match cause_index.get_cloned(id) {
+            .Some(existing) => cause_issues[existing.to_u64()].push(i)
             .None => {
-                if cause_ids.len() >= K2_REFUSAL_MAX_CAUSES - 1 { return K2WaveRefusals {} }
                 let next = cause_ids.len().to_u32()
                 cause_index.insert(id, next)
                 cause_ids.push(id)
-                next
+                cause_issues.push([i])
             }
         }
-        issue_cause.push(ci)
     }
     let direct_roots = all_direct_roots && all_direct_stages
     if picks.len() == 0 {
@@ -1132,15 +1127,22 @@ priv fn k2_record_wave_refusals(
     }
     // Restrict lazy site loading and context extraction strictly to the root-cause definitions
     // referenced by recorded picks so widened cohorts do not restore spans for unselected siblings.
-    let used_causes = Set.new<u32>()
+    let used_causes = Vec.filled<bool>(cause_issues.len(), false)
+    let scoped_mark = Vec.filled<bool>(reported.len(), false)
     for k in 0..record_end {
         if attrs.get_view(k) is .Some(.Refused(causes)) {
-            for ci in causes.view_of() { let _ = used_causes.insert(ci) }
+            for ci in causes.view_of() {
+                let slot = ci.to_u64()
+                if !used_causes[slot] {
+                    used_causes[slot] = true
+                    for idx in cause_issues[slot].view_of() { scoped_mark[idx] = true }
+                }
+            }
         }
     }
     let scoped_issues: Vec<blood.query.QueryIssue> = []
     for i in 0..reported.len() {
-        if used_causes.contains(issue_cause[i]) { scoped_issues.push(reported[i].clone()) }
+        if scoped_mark[i] { scoped_issues.push(reported[i].clone()) }
     }
     let saved_issues = std.mem.replace<Vec<blood.query.QueryIssue>>(
         mut cs.result.issues, move scoped_issues,
@@ -1150,7 +1152,6 @@ priv fn k2_record_wave_refusals(
     cs.result.issues = move saved_issues
     let rendered = Map.new<Vec<u8>, str>()
     let recorded = Set.with_capacity<u64>(record_count)
-    let want = Set.new<u32>()
     let pick_issues: Vec<blood.query.QueryIssue> = []
     for k in 0..record_end {
         let .Some(.Refused(causes)) = attrs.get_view(k) else { continue }
@@ -1158,11 +1159,11 @@ priv fn k2_record_wave_refusals(
         let why = match rendered.get_cloned(key) {
             .Some(cached) => cached
             .None => {
-                want.clear()
                 pick_issues.clear()
-                for ci in causes.view_of() { let _ = want.insert(ci) }
-                for i in 0..reported.len() {
-                    if want.contains(issue_cause[i]) { pick_issues.push(reported[i].clone()) }
+                for ci in causes.view_of() {
+                    for idx in cause_issues[ci.to_u64()].view_of() {
+                        pick_issues.push(reported[idx].clone())
+                    }
                 }
                 let text = match qv2_messages(pick_issues.view_of(), contexts) {
                     .Some(messages) => std.text.join(messages, "\n")

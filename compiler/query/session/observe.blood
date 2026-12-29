@@ -662,7 +662,10 @@ pub fn QuerySession.member_refused(cs: QuerySession, id: blood_core.DefId) -> bo
 
 /// Whether clean `.Instance` walks must also inspect settled `.Unit`/`.CountedUnit` projections.
 @derive(Copy, Eq)
-priv enum UnitCheck { Skip, Require }
+priv enum UnitCheck {
+    Skip
+    Require
+}
 
 /// Validated candidate root-cause table for one `member_refusal_causes` query.
 priv struct RefusalSpec {
@@ -680,26 +683,18 @@ priv fn RefusalSpec.all_bake(spec: RefusalSpec, xs: [u32]) -> bool {
     true
 }
 
-/// Merge sorted unique cause indices `src` into sorted unique `dst`.
-priv fn refusal_merge_causes(mut dst: Vec<u32>, src: [u32]) {
-    if src.len() == 0 { return }
-    if dst.len() == 0 {
-        for x in src { dst.push(x) }
-        return
-    }
-    let out = Vec.with_capacity<u32>(dst.len() + src.len())
-    let i: u64 = 0
-    let j: u64 = 0
-    while i < dst.len() && j < src.len() {
-        let a = dst[i]
-        let b = src[j]
-        if a < b { out.push(a); i += 1 }
-        else if b < a { out.push(b); j += 1 }
-        else { out.push(a); i += 1; j += 1 }
-    }
-    while i < dst.len() { out.push(dst[i]); i += 1 }
-    while j < src.len() { out.push(src[j]); j += 1 }
-    dst = move out
+/// True when a blocked product's `record_need` barrier can expand dynamically across schedules.
+priv fn refusal_dynamic_blocked(
+    mut cs: QuerySession, p: blood_core.Product,
+) -> bool needs { std.sys.Fs } {
+    if !(p.phase is .Access | .Instance | .Bake | .Unit | .CountedUnit) { return true }
+    let .Member(mid) = p.subject else { return false }
+    if !(p.phase is .Access) { return false }
+    let .Some(name) = cs.binding(mid) else { return false }
+    // `entry_access_providers` reads `.Contract` before demanding `main`'s default-layer loans.
+    (name.label == "main" || name.label.ends_with(".main")) &&
+        !blood.ingest.vis_is_private(name.label) &&
+        blood.check.provide_entry_name(blood.declared_join(name.ns, name.label))
 }
 
 /// Iteratively verify `root`'s untainted refusal cone terminates solely in validated unspecialized
@@ -708,13 +703,13 @@ priv fn refusal_merge_causes(mut dst: Vec<u32>, src: [u32]) {
 /// any specialized refused product, tainted SCC ring member, unverified `Blocked` product, cycle,
 /// root refusal with prior refused dependencies, or foreign root cause resolves to `.Incomplete`.
 priv fn refusal_product_causes(
-    mut cache: Cache,
-    mut wave: Wave,
+    mut cs: QuerySession,
     root: blood_core.Product,
     spec: RefusalSpec,
     mut memo: Map<blood_core.Product, RefusalCauses>,
 ) -> RefusalCauses needs { std.sys.Fs } {
     if memo.get_cloned(root) is .Some(hit) { return hit }
+    let multi_wave = spec.phases.len() > 1
     let visiting = Set.new<blood_core.Product>()
     let stack: Vec<(blood_core.Product, bool)> = [(root, false)]
     while stack.len() > 0 {
@@ -722,19 +717,35 @@ priv fn refusal_product_causes(
         if expanded {
             let _ = visiting.remove(p)
             if memo.contains(p) { continue }
-            let deps = match wave.refusal.deps.get_view(p) {
+            let deps = match cs.reader.wave.refusal.deps.get_view(p) {
                 .Some(xs) => xs
                 .None => { memo.insert(p, .Incomplete); continue }
             }
             if deps.len() == 0 { memo.insert(p, .Incomplete); continue }
             let acc: Vec<u32> = []
+            let has_multi = false
             let ok = for dep in deps.view_of() {
+                // `splice_bodies` / nopad `body_layouts_demand` add foreign `.Check` dynamically.
+                if multi_wave && p.phase is .Access && dep.phase is .Check &&
+                    dep.subject != p.subject { break false }
                 match memo.get_view(dep) {
-                    .Some(.Refused(xs)) => refusal_merge_causes(mut acc, xs.view_of())
+                    .Some(.Refused(xs)) => {
+                        if xs.len() > 1 { has_multi = true }
+                        for x in xs.view_of() { acc.push(x) }
+                    }
                     .Some(.Clean) | .Some(.Incomplete) | .None => break false
                 }
             } else { true }
-            let verdict: RefusalCauses = if ok && acc.len() != 0 {
+            let raw_len = acc.len()
+            if ok && deps.len() > 1 {
+                acc.sort_unstable()
+                acc.dedup()
+            }
+            // Fail closed on multi-cause `.Bake` or overlapping multi-cause branches: a staggered
+            // singleton can settle a shared cause earlier and halt `record_need` before the rest.
+            let disjoint_ok = !has_multi || acc.len() == raw_len
+            let bake_ok = !(p.phase is .Bake) || acc.len() == 1
+            let verdict: RefusalCauses = if ok && acc.len() != 0 && disjoint_ok && bake_ok {
                 .Refused(move acc)
             } else { .Incomplete }
             memo.insert(p, move verdict)
@@ -748,7 +759,7 @@ priv fn refusal_product_causes(
         let has_rows = false
         let has_root = false
         let has_blocked = false
-        if wave.computed.get_view(p) is .Some(rows) {
+        if cs.reader.wave.computed.get_view(p) is .Some(rows) {
             has_rows = true
             for out in rows.view_of() {
                 if out.answer is .Rejected | .Failed { has_root = true }
@@ -763,12 +774,12 @@ priv fn refusal_product_causes(
             memo.insert(p, .Clean)
             continue
         }
-        if p.specialization is .Some || wave.refusal.tainted.contains(p) {
+        if p.specialization is .Some || cs.reader.wave.refusal.tainted.contains(p) {
             memo.insert(p, .Incomplete)
             continue
         }
         if has_root {
-            let has_deps = wave.refusal.deps.get_view(p) is .Some(xs) && xs.len() != 0
+            let has_deps = cs.reader.wave.refusal.deps.get_view(p) is .Some(xs) && xs.len() != 0
             if !has_blocked && !has_deps && p.subject is .Member(mid) &&
                 spec.by_id.get_cloned(mid) is .Some((ci, want_phase)) && p.phase == want_phase {
                 memo.insert(p, .Refused([ci]))
@@ -777,12 +788,13 @@ priv fn refusal_product_causes(
             }
             continue
         }
-        if !wave.refusal.verified.contains(p) &&
-            !resolve_prior_access_refusal(mut cache, mut wave, p) {
+        if (multi_wave && refusal_dynamic_blocked(mut cs, p)) ||
+            (!cs.reader.wave.refusal.verified.contains(p) &&
+                !resolve_prior_access_refusal(mut cs.reader.cache, mut cs.reader.wave, p)) {
             memo.insert(p, .Incomplete)
             continue
         }
-        let deps = match wave.refusal.deps.get_view(p) {
+        let deps = match cs.reader.wave.refusal.deps.get_view(p) {
             .Some(xs) => xs
             .None => { memo.insert(p, .Incomplete); continue }
         }
@@ -857,39 +869,43 @@ priv fn refusal_bake_instance(
         .Incomplete => return .Incomplete
         .Blocked => ()
     }
+    let up_cause: Option<u32> = .None
     for phase in [blood_core.Phase.Unit, blood_core.Phase.CountedUnit] {
         let up = blood_core.Product {
             subject: cur.subject, phase, specialization: cur.specialization,
         }
         if !cs.reader.wave.computed.contains(up) { continue }
         if cs.reader.wave.refusal.tainted.contains(up) { return .Incomplete }
-        if refusal_product_causes(
-            mut cs.reader.cache, mut cs.reader.wave, up, spec, mut memo,
-        ) is .Refused(xs) && spec.all_bake(xs.view_of()) {
+        if refusal_product_causes(mut cs, up, spec, mut memo) is .Refused(xs) &&
+            xs.len() == 1 && spec.all_bake(xs.view_of()) {
+            if up_cause is .Some(prev) && prev != xs[0] { return .Incomplete }
+            up_cause = .Some(xs[0])
             continue
         }
         if up.specialization is .None && cs.reader.wave.refusal.verified.contains(up) {
             return .Incomplete
         }
     }
-    // Always inspect UnitBody.constants: close_const reads SigsView.row before .Bake, so a
-    // verified .Blocked unit can stop before demanding a sibling constant's .Bake.
+    // Always inspect UnitBody.constants: close_const reads SigsView.row before .Bake, and
+    // record_need stops on the first blocked row. Fail closed when one unit hits multiple `.Bake`
+    // causes because a staggered singleton can halt at the first and report a strict subset.
     let .Some(consts) = refusal_instance_constants(mut cs, cur) else { return .Incomplete }
-    let acc: Vec<u32> = []
+    let found: Option<u32> = .None
     for lin in consts {
         let bp = member_product(as_id(lin), .Bake)
-        match refusal_product_causes(
-            mut cs.reader.cache, mut cs.reader.wave, bp, spec, mut memo,
-        ) {
+        match refusal_product_causes(mut cs, bp, spec, mut memo) {
             .Clean => ()
             .Refused(xs) => {
-                if !spec.all_bake(xs.view_of()) { return .Incomplete }
-                refusal_merge_causes(mut acc, xs.view_of())
+                if xs.len() != 1 || !spec.all_bake(xs.view_of()) { return .Incomplete }
+                if found is .Some(prev) && prev != xs[0] { return .Incomplete }
+                found = .Some(xs[0])
             }
             .Incomplete => return .Incomplete
         }
     }
-    if acc.len() != 0 { .Refused(move acc) } else { .Incomplete }
+    let .Some(ci) = found else { return .Incomplete }
+    if up_cause is .Some(prev) && prev != ci { return .Incomplete }
+    .Refused([ci])
 }
 
 /// Finite-height refusal lattice over a clean `.Instance`'s transitive `.Calls` closure.
@@ -905,19 +921,18 @@ priv enum ReachRefusal {
     Incomplete
 }
 
-/// Join two clean-instance reachability verdicts, failing closed on incompatible demand stages.
+/// Join two `.Live`/`.Dead` reachability verdicts (`.Bake` runs in `refusal_propagate_bakes`).
 priv fn ReachRefusal.join(a: ReachRefusal, b: ReachRefusal) -> ReachRefusal {
     if a is .Clean { return b.clone() }
     if b is .Clean { return a.clone() }
+    // For k >= 3, branches like `a + y(b, c)` and `b + z(a, c)` can settle `a` and `b` early and
+    // halt `record_need` before `c`; for k <= 2, the only disjoint split is `{a} | {b}`.
     match (a, b) {
-        (.Live(xs), .Live(ys)) => if xs == ys { .Live(xs.clone()) } else { .Incomplete }
-        (.Live(xs), .Dead(ys)) => if xs == ys { .Live(xs.clone()) } else { .Incomplete }
-        (.Dead(xs), .Live(ys)) => if xs == ys { .Live(xs.clone()) } else { .Incomplete }
-        (.Dead(xs), .Dead(ys)) => if xs == ys { .Dead(xs.clone()) } else { .Incomplete }
-        (.Bake(xs), .Bake(ys)) => {
-            let merged = xs.clone()
-            refusal_merge_causes(mut merged, ys.view_of())
-            .Bake(move merged)
+        (.Live(xs), .Live(ys)) | (.Live(xs), .Dead(ys)) | (.Dead(xs), .Live(ys)) => {
+            if xs == ys && xs.len() <= 2 { .Live(xs.clone()) } else { .Incomplete }
+        }
+        (.Dead(xs), .Dead(ys)) => {
+            if xs == ys && xs.len() <= 2 { .Dead(xs.clone()) } else { .Incomplete }
         }
         _ => .Incomplete
     }
@@ -927,18 +942,91 @@ priv fn ReachRefusal.join(a: ReachRefusal, b: ReachRefusal) -> ReachRefusal {
 priv fn ReachRefusal.into_causes(move r: ReachRefusal) -> RefusalCauses {
     match move r {
         .Clean => .Clean
-        .Live(xs) => .Refused(move xs)
-        .Dead(xs) => .Refused(move xs)
-        .Bake(xs) => .Refused(move xs)
+        .Live(xs) | .Dead(xs) | .Bake(xs) => .Refused(move xs)
         .Incomplete => .Incomplete
+    }
+}
+
+/// Flood `.Incomplete` backwards over `rev` from nodes already marked `.Incomplete` in `stack`.
+priv fn refusal_flood_incomplete(
+    rev: [Vec<u64>],
+    mut state: Vec<ReachRefusal>,
+    mut stack: Vec<u64>,
+) {
+    while stack.len() > 0 {
+        let u = stack.pop() ?? break
+        for caller in rev[u].view_of() {
+            if !(state[caller] is .Incomplete) {
+                state[caller] = .Incomplete
+                stack.push(caller)
+            }
+        }
+    }
+}
+
+/// Propagate `.Bake` seeds in ascending cause-index order with one reverse BFS per distinct cause,
+/// appending each `ci` in place so total work stays `O(E * M + M log M)` without `Vec` merges.
+priv fn refusal_propagate_bakes(
+    rev: [Vec<u64>],
+    bake_by_ci: Map<u32, Vec<u64>>,
+    mut state: Vec<ReachRefusal>,
+    mut inc_work: Vec<u64>,
+) {
+    if bake_by_ci.len() == 0 { return }
+    let cis: Vec<u32> = [ci for ci in bake_by_ci.keys_view()]
+    cis.sort_unstable()
+    let seen_gen = Vec.filled<u64>(state.len(), 0)
+    let bfs: Vec<u64> = []
+    let gen: u64 = 0
+    for ci in cis {
+        let .Some(seeds) = bake_by_ci.get_view(ci) else { continue }
+        gen += 1
+        bfs.clear()
+        for u in seeds.view_of() {
+            if seen_gen[u] != gen && !(state[u] is .Incomplete) {
+                seen_gen[u] = gen
+                bfs.push(u)
+            }
+        }
+        let head: u64 = 0
+        while head < bfs.len() {
+            let u = bfs[head]
+            head += 1
+            let prev = std.mem.replace(mut state[u], .Clean)
+            match move prev {
+                .Incomplete => {
+                    state[u] = .Incomplete
+                    continue
+                }
+                .Live | .Dead => {
+                    state[u] = .Incomplete
+                    inc_work.push(u)
+                    refusal_flood_incomplete(rev, mut state, mut inc_work)
+                    continue
+                }
+                .Clean => state[u] = .Bake([ci])
+                .Bake(xs) => {
+                    let ys = move xs
+                    ys.push(ci)
+                    state[u] = .Bake(move ys)
+                }
+            }
+            for caller in rev[u].view_of() {
+                if seen_gen[caller] != gen && !(state[caller] is .Incomplete) {
+                    seen_gen[caller] = gen
+                    bfs.push(caller)
+                }
+            }
+        }
     }
 }
 
 /// Walk a clean `root_inst`'s uncached transitive settled `.Calls` closure against `spec`.
 /// The BFS finishes even after hitting missing `.Calls` or incomplete children so already-decoded
-/// sibling cones and independent cycles are kept; non-clean seeds propagate backwards over `rev`
-/// to a fixed point so cycles never drop a reachable cause. `inst_memo` stores only clean
-/// `.Instance`s so each is decoded at most once across all picks.
+/// sibling cones and independent cycles are kept. `.Incomplete` and `.Live`/`.Dead` (height 3)
+/// propagate backwards first, then `.Bake` seeds run one reverse BFS per distinct cause index so
+/// cycles never drop a reachable cause. `inst_memo` stores only clean `.Instance`s so each is
+/// decoded at most once across all picks.
 priv fn refusal_reach_causes(
     mut cs: QuerySession,
     root_inst: blood_core.Product,
@@ -948,93 +1036,139 @@ priv fn refusal_reach_causes(
     target_mask: u8 = 255,
 ) -> RefusalCauses needs { std.sys.Fs } {
     if inst_memo.get_cloned(root_inst) is .Some(hit) { return hit.into_causes() }
-    let seen = Set.new<blood_core.Product>()
+    let index = Map.new<blood_core.Product, u64>()
     let queue: Vec<blood_core.Product> = [root_inst]
-    let rev = Map.new<blood_core.Product, Vec<blood_core.Product>>()
-    let state = Map.new<blood_core.Product, ReachRefusal>()
-    let work: Vec<blood_core.Product> = []
-    let _ = seen.insert(root_inst)
+    let rev: Vec<Vec<u64>> = [[]]
+    let state: Vec<ReachRefusal> = []
+    let inc_work: Vec<u64> = []
+    let ld_work: Vec<u64> = []
+    let bake_by_ci = Map.new<u32, Vec<u64>>()
+    index.insert(root_inst, 0)
     let at: u64 = 0
     while at < queue.len() {
-        let cur = queue[at]
+        let cur_idx = at
+        let cur = queue[cur_idx]
         at += 1
         let seed: ReachRefusal = .Clean
+        let has_bake = false
         if spec.unit_check is .Require {
             match refusal_bake_instance(mut cs, cur, spec, mut memo) {
                 .Clean => ()
-                .Refused(xs) => seed = .Bake(move xs)
+                .Refused(xs) => {
+                    has_bake = true
+                    for ci in xs { bake_by_ci.push_entry<u32, u64>(ci, cur_idx) }
+                }
                 .Incomplete => seed = .Incomplete
             }
         }
         let .Some(calls) = refusal_instance_calls(mut cs, cur) else {
-            state.insert(cur, .Incomplete)
-            work.push(cur)
+            state.push(.Incomplete)
+            inc_work.push(cur_idx)
             continue
         }
         // Direct live refused children of one clean instance are enqueued together in one
         // `ReadyFrontier.children` / `reach_drain` batch, so union them into one `.Live` seed.
         let direct_live: Vec<u32> = []
+        let live_hits: u64 = 0
+        let live_multi = false
         for child in calls {
             let cp = child.key.instance()
             if !call_live_on(child.target_mask, target_mask) {
                 // `stage_unit` and `close_emit_dead_stubs` read a 1-hop target-dead callee's own
                 // `.Instance` (never its `.Unit`, body constants, or transitive `.Calls`), so skip
-                // already-clean `inst_memo` keys and never insert `cp` into `seen` or `inst_memo`.
+                // already-clean `inst_memo` keys and never insert `cp` into `index` or `inst_memo`.
                 if inst_memo.contains(cp) { continue }
-                match refusal_product_causes(
-                    mut cs.reader.cache, mut cs.reader.wave, cp, spec, mut memo,
-                ) {
+                match refusal_product_causes(mut cs, cp, spec, mut memo) {
                     .Clean => ()
                     .Incomplete => seed = .Incomplete
                     .Refused(xs) => seed = ReachRefusal.join(seed, .Dead(move xs))
                 }
                 continue
             }
-            if inst_memo.get_cloned(cp) is .Some(cached) {
-                seed = ReachRefusal.join(seed, cached)
+            if inst_memo.get_view(cp) is .Some(cached) {
+                match cached {
+                    .Clean => ()
+                    .Incomplete => seed = .Incomplete
+                    .Bake(xs) => {
+                        has_bake = true
+                        for ci in xs.view_of() { bake_by_ci.push_entry<u32, u64>(ci, cur_idx) }
+                    }
+                    .Live | .Dead => seed = ReachRefusal.join(seed, cached)
+                }
                 continue
             }
-            if seen.contains(cp) {
-                rev.push_entry<blood_core.Product, blood_core.Product>(cp, cur)
+            if index.get_cloned(cp) is .Some(child_idx) {
+                rev[child_idx].push(cur_idx)
                 continue
             }
-            match refusal_product_causes(
-                mut cs.reader.cache, mut cs.reader.wave, cp, spec, mut memo,
-            ) {
+            match refusal_product_causes(mut cs, cp, spec, mut memo) {
                 .Clean => {
-                    let _ = seen.insert(cp)
-                    rev.push_entry<blood_core.Product, blood_core.Product>(cp, cur)
+                    let next_idx = queue.len()
+                    index.insert(cp, next_idx)
                     queue.push(cp)
+                    rev.push([cur_idx])
                 }
                 .Incomplete => seed = .Incomplete
-                .Refused(xs) => refusal_merge_causes(mut direct_live, xs.view_of())
+                .Refused(xs) => {
+                    live_hits += 1
+                    if xs.len() > 1 { live_multi = true }
+                    for x in xs { direct_live.push(x) }
+                }
             }
         }
-        if direct_live.len() != 0 {
-            seed = ReachRefusal.join(seed, .Live(move direct_live))
+        if live_hits > 0 {
+            let raw_len = direct_live.len()
+            if live_hits > 1 {
+                direct_live.sort_unstable()
+                direct_live.dedup()
+            }
+            if live_multi && direct_live.len() != raw_len {
+                seed = .Incomplete
+            } else {
+                seed = ReachRefusal.join(seed, .Live(move direct_live))
+            }
         }
-        if !(seed is .Clean) {
-            state.insert(cur, move seed)
-            work.push(cur)
+        if has_bake && !(seed is .Clean) { seed = .Incomplete }
+        match seed {
+            .Incomplete => inc_work.push(cur_idx)
+            .Live | .Dead => ld_work.push(cur_idx)
+            .Clean | .Bake => ()
         }
+        state.push(move seed)
     }
-    while work.len() > 0 {
-        let cur = work.pop() ?? break
-        let .Some(cur_state) = state.get_cloned(cur) else { continue }
-        let .Some(callers) = rev.get_view(cur) else { continue }
-        for k in 0..callers.len() {
-            let caller = callers[k]
-            let prev = state.get_cloned(caller) ?? .Clean
-            let next = ReachRefusal.join(prev, cur_state)
-            if next != prev {
-                state.insert(caller, move next)
-                work.push(caller)
+    let n = queue.len()
+    refusal_flood_incomplete(rev.view_of(), mut state, mut inc_work)
+    if ld_work.len() > 0 {
+        let in_work = Vec.filled<bool>(n, false)
+        for u in ld_work.view_of() { in_work[u] = true }
+        while ld_work.len() > 0 {
+            let u = ld_work.pop() ?? break
+            in_work[u] = false
+            if state[u] is .Incomplete | .Clean { continue }
+            let cur_state = state[u].clone()
+            for caller in rev[u].view_of() {
+                if state[caller] is .Incomplete { continue }
+                let next = ReachRefusal.join(state[caller], cur_state)
+                if next is .Incomplete {
+                    state[caller] = .Incomplete
+                    inc_work.push(caller)
+                } else if next != state[caller] {
+                    state[caller] = move next
+                    if !in_work[caller] {
+                        in_work[caller] = true
+                        ld_work.push(caller)
+                    }
+                }
+            }
+            if inc_work.len() > 0 {
+                refusal_flood_incomplete(rev.view_of(), mut state, mut inc_work)
             }
         }
     }
-    for p in seen.items_view() {
-        let verdict = state.remove(p) ?? .Clean
-        inst_memo.insert(p, move verdict)
+    refusal_propagate_bakes(rev.view_of(), bake_by_ci, mut state, mut inc_work)
+    for i in 0..n {
+        let verdict = std.mem.replace(mut state[i], .Clean)
+        inst_memo.insert(queue[i], move verdict)
     }
     (inst_memo.get_cloned(root_inst) ?? .Incomplete).into_causes()
 }
@@ -1194,9 +1328,7 @@ pub fn QuerySession.member_refusal_causes(
             continue
         }
         let p_inst = member_product(id, .Instance)
-        match refusal_product_causes(
-            mut cs.reader.cache, mut cs.reader.wave, p_inst, spec, mut memo,
-        ) {
+        match refusal_product_causes(mut cs, p_inst, spec, mut memo) {
             .Refused(xs) => out.push(.Refused(move xs))
             .Incomplete => out.push(.Incomplete)
             .Clean => out.push(refusal_reach_causes(
